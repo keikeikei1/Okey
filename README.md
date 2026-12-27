@@ -1,0 +1,156 @@
+# Okey 极简密钥中心 / Minimal Secret Center
+
+密钥存一处，调用不用换，省去跑官网的麻烦。
+
+中文：极简 Key 存放调用中心，一张密钥表、无分组。密钥默认不出软件：程序带单把密钥的令牌请求
+`POST /v1/proxy`，中心校验域名白名单后注入密钥转发，响应中密钥明文打码。
+取用模式 `GET /v1/secrets` 默认关闭，按密钥开关打开才允许，且仅主账号令牌可取用；分账号令牌只能代理调用，禁止明文取用。
+界面中英双语，跟随浏览器语言，无切换按钮。主界面一张表，日志点右上角图标单独查看（分页+导出 CSV），改密码/导出备份/导入备份/登出也在右上角图标。arm64 / x86_64 双架构（python:3.13-slim 多架构镜像）。
+
+English: Minimal key store + credential proxy, one flat table, no groups. Secrets never
+leave the service by default: callers POST /v1/proxy with a per-secret token,
+the service checks the domain allowlist, injects the secret, forwards, and
+redacts the secret from responses. Fetch mode GET /v1/secrets is off by
+default per secret. Bilingual UI following browser language. Multi-arch arm64/x86_64.
+
+## 部署 / Deploy
+```bash
+mkdir -p data secrets && sudo chown -R 10001:10001 data secrets && chmod 700 data secrets
+# 容器以 UID 10001 运行：bind mount 目录属主必须是 10001，否则容器无权写入
+# (container runs as UID 10001; bind-mounted dirs must be owned by 10001)
+docker compose up -d --build
+# 打开 http://<your-server-ip>:8210
+```
+首次部署没有默认账号：第一次打开显示「创建管理员」页，自己设用户名和密码
+（至少 8 位），创建后自动登录；之后只显示登录页，注册接口关闭。
+谁先注册谁就是管理员，所以部署后请马上打开注册，不要把未注册的实例
+暴露给别人。只绑局域网+尾网 IP，不上公网。
+创建管理员后会弹一次主密钥（64 位十六进制，解密备份用），只显示这一次、
+关掉不再显示，审计记 `master_key_shown`（不记值）。请单独存密码库，
+不要和备份放一起；恢复时把这串存为 `secrets/master.key`（权限 600）。
+恢复旧备份也可以在创建管理员页选填旧主密钥（64 位十六进制粘贴，或选 .key 文件上传，32 字节二进制/64 位十六进制文本均可）：填了就用它
+替换自动生成的（审计记 `master_key_imported`，不回显），不填自动生成弹一次。
+库里已有密钥且旧主密钥解不开时拒绝填入，防把已有密钥孤儿化。
+
+First run has no default account: open the page, create the admin
+(username + password, 8+ chars), and you are logged in. After that only
+the login page shows and registration is closed. Whoever registers
+first becomes admin, so register right after deploying. LAN + tailnet
+bind only, never public. After creating the admin, the master key
+(64-char hex, decrypts backups) is shown exactly once; store it
+separately (e.g. password manager), never with the backup. To restore
+an old backup you may instead paste the old master key (64-char hex)
+or upload the .key file (raw 32 bytes or 64-char hex text) on the
+create-admin page: it replaces the auto-generated key and is
+never echoed back; leave it empty to auto-generate.
+上游代理 UPSTREAM_PROXY 环境变量配置，可设空关闭（compose 里 `.env` 写
+`UPSTREAM_PROXY=` 即直连；不写则用 compose 默认代理）。服务 32 线程
+（`THREADS` 可调），单令牌代理并发上限 8（`TOKEN_CONCURRENCY` 可调），
+慢调用不会卡死界面与健康检查。代理响应默认最多 32 MiB（按解压后字节计），
+总时长最多 120 秒，可用 `MAX_PROXY_RESPONSE_BYTES` 与
+`MAX_PROXY_DURATION_SECONDS` 调整；超限会中止流并释放并发槽。
+Proxy responses default to a 32 MiB decompressed-byte cap and a 120-second
+total duration (`MAX_PROXY_RESPONSE_BYTES`, `MAX_PROXY_DURATION_SECONDS`);
+exceeding either aborts the stream and releases its concurrency slot.
+Secret values are capped at 16 KiB (`MAX_SECRET_VALUE_BYTES`).
+
+## 代理调用 / Proxy call
+```bash
+curl -X POST http://<your-server-ip>:8210/v1/proxy \
+  -H "Authorization: Bearer <token>" -H 'Content-Type: application/json' \
+  -d '{"secret":"API_KEY","url":"https://api.example.com/v1/x","method":"POST","body":{"a":1}}'
+```
+
+## 备份 / Backup
+界面右上角导出图标可下载备份数据库：密钥值为 AES-256-GCM 密文、不含主密钥，
+但用户名、密码/令牌哈希、审计日志、密钥元数据是明文，**按敏感文件保管**。
+恢复：界面右上角导入图标（仅主账号）上传备份文件即可：导入只恢复密钥、
+令牌、日志（已吊销令牌可能复活；创建者不是当前账号的令牌——如已删分账号
+的旧令牌——导入时一律吊销，不会复活），**当前账号、密码和登录状态保留，
+备份里的账号不导入**，弹窗有警告；
+导入前自动把当前库快照到 `data/okey.db.pre-import-<时间>-<随机>.db`（600，
+可回滚，不自动删），校验备份完整性、精确 schema 白名单（表/列/类型、行类型与取值、引用不悬空、
+审计哈希链连续）、备份 HMAC 签名（覆盖全部表数据、元数据如允许域名/取用开关
+及完整 schema DDL 含索引定义，篡改即拒绝；旧版无签名或旧版签名备份拒绝导入，
+请用当前版本重新导出）、必需唯一约束（键名/令牌哈希/用户名）齐全、
+含管理员账号、且当前主密钥能解密全部密钥才执行，否则拒绝且不动当前数据；
+导入先关门禁再等已进入的请求全部完成（排空，超时则放弃导入返回 503），
+导入期间新请求返回 503，防并发改动被恢复覆盖；
+无密钥绑定/无创建者的旧令牌导入时一律吊销且不能调用；
+导入后不用重新登录。导入已成功但完成审计写入失败时返回成功加警告，
+不要重复导入。导入上限单独放宽（默认 256MB，`MAX_IMPORT_BYTES` 可调），
+不受一般请求体 10MB 上限影响，日志再多导出的备份也能导回。
+手动恢复也可以：停容器，删除 `data/okey.db-wal` 与
+`data/okey.db-shm`（防旧 WAL 回放），把备份文件放回 `data/okey.db`，
+放回原主密钥 `secrets/master.key`（权限 600），启动。
+Restore via the import icon (admin only): restores secrets/tokens/log only
+— current accounts, passwords and login session are kept, backup accounts
+are not imported, and tokens whose creator is not a current account
+(e.g. a deleted sub-account's) are revoked on import, never resurrected —
+after integrity/exact-schema/audit-chain/HMAC-signature (covering all
+rows, metadata and the full schema DDL incl. index definitions)/
+unique-constraint/admin/decrypt checks
+(unsigned or old-signature backups are refused; re-export with the
+current version); import first closes the gate and drains in-flight
+requests (aborting with 503 on timeout) before restoring;
+auto-snapshots
+the current DB into `data/okey.db.pre-import-*.db` first; manual file
+restore also works (manual restore replaces accounts too).
+主密钥文件缺失但数据库里有密钥时，程序拒绝启动并报错，不会静默生成新主密钥。
+主密钥与已有密钥不匹配（换错 key）且已有账号时同样拒绝启动，防新旧密钥混写孤儿化。
+主密钥文件权限必须恰为 `600`，否则服务拒绝启动。
+The master-key file must have mode `0600`; otherwise startup is refused.
+数据库 `data/okey.db` 与主密钥 `secrets/master.key` **分开备份**：
+数据库可进常规备份，主密钥单独存密码库。主密钥丢失 = 密钥不可恢复；
+两者同包泄露 = 全部密钥泄露。
+Back up DB and master key separately. Losing master key = unrecoverable.
+
+## 清理 / Cleanup
+```bash
+# 在项目目录停止服务（保留数据库、主密钥和项目文件）
+docker compose down
+# 可选：仅当没有其他项目使用该镜像时删除镜像
+docker image rm okey:1.0.0
+```
+
+**永久删除项目目录会同时销毁数据库、加密密钥和应用文件，无法通过镜像恢复。只有在已分别完成并验证数据库与主密钥备份后，才考虑删除 `/data/apps/okey`。**
+
+Stopping the container keeps the bind-mounted database and master key. Permanently deleting the project directory also destroys both; verify separate, recoverable backups first.
+
+## 安全设计与参考 / Security design & references
+- OWASP Secrets Management Cheat Sheet: 集中存储、最小权限（一把密钥一令牌+域名白名单）、审计、密钥不进代码/日志、主密钥与数据分离。
+- OWASP ASVS V2/V3/V7: Argon2id 密码哈希、会话 HttpOnly+SameSite=Strict、3h 过期、登出/改密服务端失效、登录限流、CSRF 双提交。
+- OWASP SSRF Prevention Cheat Sheet: 域名白名单、代理只许 https（443，http 返回 400，防密钥明文转发）、拒绝 URL 内嵌凭据、不自动跟随重定向、剥离 Cookie/Authorization/Host 等请求头。注入头名保存时校验，禁用 Host/Cookie/Content-Length 等。
+  解析后 IP 校验（仅普通公网单播，任一解析结果为私网/回环/链路本地/组播/site-local/NAT64 等特殊段即拒绝）
+  在直连和上游代理（UPSTREAM_PROXY）两种模式都生效，且连接**钉在校验过的 IP** 上：
+  请求 URL 的主机换成该 IP 字面量，代理只 CONNECT 到这个 IP、不再二次解析域名，
+  分流 DNS / DNS rebinding 把域名指到私网也进不去；TLS SNI、证书校验和 Host 头
+  仍用原域名。代价：本地解析不到的域名直接 502（不靠代理解析兜底），
+  本地解析若返回 fake-ip 等非全局地址会被拒绝。
+- tokenless / Gatehouse 设计: 写只不可读（界面只显示末4位）、域名白名单、响应打码（原文、URL 编码大小写、quote_plus、JSON 转义形式与响应头）、审计失败关闭（审计写失败拒绝代理/取用/导出/登录；增删改密钥、建/吊销/审批令牌、改密码、建/删分账号与审计同事务，审计写失败整笔回滚返回 503，不留无审计的变更）。打码是防误回显的纵深防御：Base64、十六进制、分段拼接等变体无法靠字符串打码完全防住，不保证恶意上游无法编码泄露；真正边界是域名白名单和不调用不可信上游。
+- NIST SP 800-57: 密钥用途分离（HKDF 派生加密/会话子密钥）、主密钥约1年轮换建议、AES-256 强度、生命周期（生成/使用/吊销/销毁）。
+- 令牌 256-bit 随机、只存 SHA-256 哈希；AES-256-GCM 每条独立 nonce、AAD 绑定键名（旧项目数据保留原 AAD 迁移）；
+  审计日志使用长度前缀字段编码的哈希链（兼容验证旧版分隔符链）；SQL 参数化；XSS 转义；CSP 等安全头；请求体与代理响应体/时长上限。
+- 审计 CSV 导出做公式注入中和（单元格首字符 `= + - @` 等前置单引号），Excel/LibreOffice 打开不会执行公式。
+- 限流表带锁+硬上限（1 万键 LRU 淘汰）；`/v1` 无效/缺失令牌按 IP 限流（60 次/分钟），随机伪造令牌不会刷大内存；有效令牌单独 600 次/分钟。
+
+## 分账号 / Sub-accounts
+主账号（首次注册者）右上角图标可创建/删除分账号。分账号只能看密钥列表
+（无值末4位）、给已有密钥建令牌（备注自动标分账号名）、吊销自己建的令牌、
+改自己密码；不能增删改密钥、导出备份、管分账号，**也不能看审计日志**
+（日志只有主账号看，分账号操作仍入审计供主账号查）。主账号删除分账号时，
+其全部令牌一并吊销失效。权限在后端强制校验，不只前端隐藏。
+Sub-accounts can only list secrets (no last-4), create tokens (auto-labelled),
+revoke their own tokens, and change their own password. No secret editing,
+export, user management, or audit-log access (admin only; sub-account actions
+are still audited). Deleting a sub-account revokes all its tokens.
+分账号建令牌时经 ntfy 通知主账号（登录/吊销不通知，失败不阻塞）：
+环境变量 `NTFY_URL`（设空关闭）、`NTFY_TOPIC`（默认 alerts）、
+`NTFY_AUTH`（user:password，只走环境变量/.env，不硬编码）。Compose 未显式设置 `NTFY_URL` 时默认使用 `http://<your-server-ip>:8095`；该 HTTP 地址仅适用于可信局域网。通知包含分账号名、密钥名和备注，不包含令牌明文；若不需要通知，在 `.env` 中设置 `NTFY_URL=`，或改为你信任的通知服务地址。
+分账号建令牌先挂起待审批（状态 pending，令牌暂不可用），ntfy 通知主账号（建令牌限流：分账号 10 次/5 分钟、主账号 60 次/5 分钟，通知 60 秒内合并）；
+主账号界面「待审批令牌」列表批准后生效、拒绝则作废（rejected）。
+分账号界面显示令牌状态待审批/已生效/已拒绝。主账号自己建令牌免审批。
+审批动作入审计（token_approve / token_reject）。审计日志主账号界面分页查看全部（每页 50 条），「导出日志」下载全部日志 CSV（含哈希链字段，导出动作本身入审计）。
+AI 调用：`GET /api/help` 纯文本全流程说明（登录→建令牌→等审批→代理调用），
+默认英文，带 `Accept-Language: zh` 或 `?lang=zh` 返回中文（`?lang=en` 强制英文）；
+`GET /api/my/tokens`、`GET /api/tokens/<id>` 查令牌审批状态。

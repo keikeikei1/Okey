@@ -1,0 +1,29 @@
+services:
+  okey:
+    build: .
+    image: okey:1.0.0
+    container_name: okey
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
+    environment:
+      UPSTREAM_PROXY: ${UPSTREAM_PROXY-}
+      NTFY_URL: ${NTFY_URL-}
+      NTFY_TOPIC: ${NTFY_TOPIC:-alerts}
+      NTFY_AUTH: ${NTFY_AUTH:-}
+      THREADS: ${THREADS:-32}
+      TOKEN_CONCURRENCY: ${TOKEN_CONCURRENCY:-8}
+      PROXY_CONCURRENCY: ${PROXY_CONCURRENCY:-24}
+      ARGON_CONCURRENCY: ${ARGON_CONCURRENCY:-3}
+      MAX_IMPORT_BYTES: ${MAX_IMPORT_BYTES:-268435456}
+      MAX_PROXY_RESPONSE_BYTES: ${MAX_PROXY_RESPONSE_BYTES:-33554432}
+      MAX_PROXY_DURATION_SECONDS: ${MAX_PROXY_DURATION_SECONDS:-120}
+    ports:
+      - "127.0.0.1:8210:8210"
+    volumes:
+      - ./data:/data
+      - ./secrets:/run/secrets
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}

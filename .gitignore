@@ -1,0 +1,19 @@
+# Local secrets and environment configuration
+.env
+.env.local
+.env.*.local
+secrets/
+
+# Runtime state, databases, logs, caches, and local environments
+data/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.log
+__pycache__/
+*.py[cod]
+.venv/
+
+# Historical working backups kept beside the deployed source
+*.bak-*
