@@ -17,3 +17,7 @@ __pycache__/
 
 # Historical working backups kept beside the deployed source
 *.bak-*
+
+# Local token files
+.muse_token*
+*.pending

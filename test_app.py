@@ -1,4 +1,4 @@
-import os, tempfile, threading, json, time
+import os, tempfile, threading, json, time, sqlite3
 tmp = tempfile.mkdtemp()
 os.environ["DATA_DIR"] = tmp
 os.environ["MASTER_KEY_FILE"] = os.path.join(tmp, "master.key")
@@ -47,7 +47,7 @@ r = c.get("/api/me"); assert r.get_json() == {"user": "kk", "role": "admin", "ne
 _r2 = c.post("/api/setup", json={"username":"evil","password":"testpass123","confirm_password":"testpass123"})
 assert _r2.status_code == 403 and "master_key" not in (_r2.get_json() or {})
 # logout, then normal login flow
-csrf0 = c.get_cookie("csrf").value
+csrf0 = c.get_cookie("okey_csrf").value
 assert c.post("/api/logout", headers={"X-CSRF-Token": csrf0}).status_code == 200
 assert c.post("/api/login", json={"username":"kk","password":"wrong"}).status_code == 401
 r = c.post("/api/login", json={"username":"kk","password":"testpass123"}); assert r.status_code == 200, r.data
@@ -55,15 +55,15 @@ assert "master_key" not in r.get_json()  # never shown again
 assert m.SESSION_TTL == 3*3600
 set_cookies = r.headers.getlist("Set-Cookie")
 assert len(set_cookies) == 2 and all("Max-Age=10800" in h for h in set_cookies), set_cookies
-session_exp = int(c.get_cookie("session").value.rsplit(".", 3)[2])
+session_exp = int(c.get_cookie("okey_session").value.rsplit(".", 3)[2])
 assert abs(session_exp - (int(time.time()) + 3*3600)) <= 2, session_exp
-csrf = c.get_cookie("csrf").value
+csrf = c.get_cookie("okey_csrf").value
 H = {"X-CSRF-Token": csrf}
 # flat secrets: no projects
 r = c.post("/api/secrets", json={"key_name":"API_KEY","value":"sk-test-1234567890abcd",
     "allowed_domains":"httpbin.org","inject_type":"bearer"}, headers=H); assert r.status_code == 200, r.data
 data = c.get("/api/secrets").get_json()
-assert len(data) == 1 and data[0]["last4"] == "abcd" and "sk-test" not in json.dumps(data), data
+assert len(data) == 1 and "last4" not in data[0] and "abcd" not in json.dumps(data) and "sk-test" not in json.dumps(data), data  # no secret-derived suffix anywhere
 assert data[0]["last_used"] is None and data[0]["allow_fetch"] == 0 and data[0]["tokens"] == []
 sid = data[0]["id"]
 # second secret + token bound to first only
@@ -103,11 +103,27 @@ assert row["allowed_domains"] == "api.httpbin.org" and row["inject_type"] == "he
 r = c.get("/v1/secrets", headers={"Authorization":f"Bearer {tok}"})
 assert r.get_json() == {"API_KEY": "sk-test-1234567890abcd"}, r.data
 assert c.post("/api/secrets", json={"key_name":"NEW_KEY","value":""}, headers=H).status_code == 400
+assert c.post("/api/secrets", json={"key_name":"NEW.KEY","value":"some-value"}, headers=H).status_code == 400
 # export backup: sqlite file, no plaintext secret, no master key bytes
 r = c.get("/api/export"); assert r.status_code == 200 and r.data[:6] == b"SQLite", r.data[:20]
 assert b"sk-test-1234567890abcd" not in r.data
 assert open(os.path.join(tmp,"master.key"),"rb").read() not in r.data
 assert "attachment" in r.headers.get("Content-Disposition","")
+# A correctly HMAC-signed backup may retain a historical dotted key name.
+_dot_path = os.path.join(tmp, "legacy-dot-key.db")
+with open(_dot_path, "wb") as _dot_file: _dot_file.write(r.data)
+_sqlite3 = __import__("sqlite3")
+_dot_conn = _sqlite3.connect(_dot_path)
+_dot_value = "historical-dot-value"
+_dot_nonce, _dot_ct = m.encrypt("", "LEGACY.KEY", _dot_value)
+_dot_cur = _dot_conn.execute(
+    "UPDATE secrets SET key_name=?,ciphertext=?,nonce=?,aad_key=? WHERE key_name=?",
+    ("LEGACY.KEY", _dot_ct, _dot_nonce, "LEGACY.KEY", "API_KEY"))
+assert _dot_cur.rowcount == 1
+m._sign_backup_conn(_dot_conn)
+_dot_conn.close()
+assert m._validate_backup(_dot_path)["secrets"] == 2
+os.unlink(_dot_path)
 # secret delete: removes row and its tokens
 other_id = [x["id"] for x in c.get("/api/secrets").get_json() if x["key_name"]=="OTHER_KEY"][0]
 assert c.delete(f"/api/secrets/{other_id}", headers=H).status_code == 200
@@ -189,7 +205,7 @@ assert c.get("/api/me").get_json()["user"] == "kk"  # session signed with new ke
 acts = [x[0] for x in m.db().execute("SELECT action FROM audit").fetchall()]
 assert "master_key_imported" in acts and "master_key_shown" not in acts, acts
 # secret created after import decrypts under the old key (restore-compatible)
-csrf = c.get_cookie("csrf").value
+csrf = c.get_cookie("okey_csrf").value
 r = c.post("/api/secrets", json={"key_name":"K1","value":"v-1234567890","allowed_domains":"api.example.com","inject_type":"bearer"}, headers={"X-CSRF-Token":csrf})
 assert r.status_code == 200, r.data
 row = m.db().execute("SELECT * FROM secrets").fetchone()
@@ -211,7 +227,7 @@ os.environ["UPSTREAM_PROXY"] = ""
 import app as m
 # seed a secret encrypted under the auto-generated key, no users yet
 nonce, ct = m.encrypt("", "K1", "v-1234567890")
-c0 = m.db(); c0.execute("INSERT INTO secrets(key_name,ciphertext,nonce,last4,created,updated,aad_key) VALUES('K1',?,?,?,0,0,'K1')", (ct, nonce, "7890")); c0.commit(); c0.close()
+c0 = m.db(); c0.execute("INSERT INTO secrets(key_name,ciphertext,nonce,created,updated,aad_key) VALUES('K1',?,?,0,0,'K1')", (ct, nonce)); c0.commit(); c0.close()
 c = m.app.test_client(); _auto = m.MK
 r = c.post("/api/setup", json={"username":"kk","password":"testpass123","master_key":bytes(range(32,64)).hex()})
 assert r.status_code == 400 and m.MK == _auto, r.data
@@ -308,17 +324,58 @@ class _FakeClient:
     def send(self, req, stream=True): return _Up()
     def close(self): pass
 _real_client, _real_gai = m.httpx.Client, m.socket.getaddrinfo
-m.httpx.Client = _FakeClient; m._HTTP_CLIENT = None
+m.httpx.Client = _FakeClient; m._reset_http_clients()
 m.socket.getaddrinfo = lambda *a, **kw: [(2,1,6,"",("93.184.216.34",443))]
 try:
     r = c.post("/v1/proxy", json={"secret":"API_KEY","url":"https://api.httpbin.org/get","method":"GET"},
                headers={"Authorization":f"Bearer {tok}"})
 finally:
-    m.httpx.Client, m.socket.getaddrinfo = _real_client, _real_gai; m._HTTP_CLIENT = None
+    m.httpx.Client, m.socket.getaddrinfo = _real_client, _real_gai; m._reset_http_clients()
 assert r.status_code == 200, r.data
 assert "Content-Encoding" not in r.headers, dict(r.headers)
 assert b"sk-test" not in r.data and b"[REDACTED]" in r.data, r.data
 assert "sk-test" not in r.headers.get("X-Echo",""), dict(r.headers)
+# duplicate case-variant caller headers are normalized; injected header wins; CRLF rejected
+_cap = {}
+class _HdrClient(_FakeClient):
+    def build_request(self, method, url, headers=None, **kw):
+        _cap['headers'] = headers; return object()
+m.httpx.Client = _HdrClient; m._reset_http_clients()
+m.socket.getaddrinfo = lambda *a, **kw: [(2,1,6,"",("93.184.216.34",443))]
+try:
+    r = c.post("/v1/proxy", json={"secret":"API_KEY","url":"https://api.httpbin.org/get","method":"GET",
+                                  "headers":{"X-API-Key":"attacker","x-api-key":"attacker2",
+                                             "Content-Type":"text/plain","content-type":"application/json",
+                                             "X-Custom":"1","x-custom":"2"}},
+               headers={"Authorization":f"Bearer {tok}"})
+    rbad = c.post("/v1/proxy", json={"secret":"API_KEY","url":"https://api.httpbin.org/get","method":"GET",
+                                     "headers":{"X-Test":"a\r\nInjected: 1"}},
+                  headers={"Authorization":f"Bearer {tok}"})
+finally:
+    m.httpx.Client, m.socket.getaddrinfo = _real_client, _real_gai; m._reset_http_clients()
+assert r.status_code == 200, r.data
+_lh = {k.lower(): v for k, v in _cap['headers'].items()}
+assert len(_lh) == len(_cap['headers'])
+assert _cap['headers'].get("Host") == "api.httpbin.org"
+assert _lh.get('x-api-key') and _lh['x-api-key'] != 'attacker'
+assert _lh.get('content-type') == 'application/json'
+assert _lh.get('x-custom') == '2'
+assert sum(1 for k in _cap['headers'] if k.lower() == 'content-type') == 1
+assert rbad.status_code == 400, rbad.data
+# pre-import rollback snapshots: keep newest 5, unmatched files untouched
+_snap_names = []
+for _i in range(7):
+    _n = f"okey.db.pre-import-2026010{_i+1}-000000-{_i:06x}.db"
+    _p = os.path.join(tmp, _n)
+    with open(_p, "wb") as _f: _f.write(b"x")
+    os.utime(_p, (1700000000 + _i, 1700000000 + _i))
+    _snap_names.append(_n)
+_other = os.path.join(tmp, "okey.db.pre-import-manual.db")
+with open(_other, "wb") as _f: _f.write(b"x")
+m._prune_pre_import_snapshots(5)
+_left = sorted(n for n in os.listdir(tmp) if n.startswith("okey.db.pre-import-"))
+assert _left == sorted(_snap_names[-5:] + ["okey.db.pre-import-manual.db"]), _left
+for _n in _left: os.unlink(os.path.join(tmp, _n))
 # password change uses password modal, not plaintext prompt()
 assert '<dialog id="pwdlg" aria-labelledby="pwdlg-title">' in html
 assert '<h3 id="pwdlg-title" data-i="changepw"></h3>' in html
@@ -364,19 +421,23 @@ assert c.post(f"/api/secrets/{sid}/tokens", json={"name":123}, headers=H).status
 assert "export:'导出备份'" in html and "export:'Export backup'" in html
 assert "导出加密备份" not in html and "Export encrypted backup" not in html
 # password change: current session reissued, old cookie dead, then change back
-_old_session = c.get_cookie("session").value
+_old_session = c.get_cookie("okey_session").value
 r = c.post("/api/password", json={"old_password":"testpass123","new_password":"newpass456"}, headers=H)
 assert r.status_code == 200 and len(r.headers.getlist("Set-Cookie")) == 2, r.data
 assert c.get("/api/me").get_json()["user"] == "kk"  # not kicked out
-_c2 = m.app.test_client(); _c2.set_cookie("session", _old_session)
+_c2 = m.app.test_client(); _c2.set_cookie("okey_session", _old_session)
 assert _c2.get("/api/me").get_json()["user"] is None  # other/old session invalid
-H = {"X-CSRF-Token": c.get_cookie("csrf").value}
+H = {"X-CSRF-Token": c.get_cookie("okey_csrf").value}
 r = c.post("/api/password", json={"old_password":"newpass456","new_password":"testpass123"}, headers=H)
 assert r.status_code == 200, r.data
-H = {"X-CSRF-Token": c.get_cookie("csrf").value}
+H = {"X-CSRF-Token": c.get_cookie("okey_csrf").value}
 assert 'id="pwsave"' in html and "b.disabled=true" in html
-# httpx client is a reused singleton
-assert m.http_client() is m.http_client(); m._HTTP_CLIENT.close(); m._HTTP_CLIENT = None
+# per-host HTTP clients: reuse within a hostname, never across hostnames
+# (pinned URLs are keyed by IP, so a shared pool would reuse an SNI/cert
+# connection negotiated for another domain resolving to the same IP)
+assert m.http_client("a.example") is m.http_client("a.example")
+assert m.http_client("a.example") is not m.http_client("b.example")
+m._reset_http_clients()
 # rate-limit dict purge
 m.RL.clear()
 for _i in range(10001): m.RL[f"old{_i}"] = [time.time()-1000]
@@ -402,7 +463,7 @@ m.NTFY_URL, m.NTFY_TOPIC, m.NTFY_AUTH = "http://ntfy:8095", "alerts", "user:pass
 m._notify_send("hello")
 assert _calls and _calls[0][0] == "http://ntfy:8095/alerts", _calls
 assert _calls[0][1]["headers"]["Authorization"].startswith("Basic "), _calls
-assert b"secretpw" not in _calls[0][1]["content"]
+assert b"password" not in _calls[0][1]["content"]
 m.httpx.post = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("down"))
 m._notify_send("hello")  # must not raise
 m.httpx.post = _real_post; m.NTFY_URL = ""; m.NTFY_AUTH = ""
@@ -438,7 +499,7 @@ assert [x["username"] for x in c.get("/api/users").get_json()] == ["alice"]
 sc = m.app.test_client()
 assert sc.post("/api/login", json={"username":"alice","password":"subpass123"}).status_code == 200
 assert sc.get("/api/me").get_json() == {"user":"alice","role":"sub","needs_setup":False}
-SH = {"X-CSRF-Token": sc.get_cookie("csrf").value}
+SH = {"X-CSRF-Token": sc.get_cookie("okey_csrf").value}
 sdata = sc.get("/api/secrets").get_json()
 assert len(sdata) == 1 and "last4" not in sdata[0] and sdata[0]["tokens"] == [], sdata  # no value hint, admin tokens hidden
 # privilege escalation all 403 (backend enforced)
@@ -477,6 +538,11 @@ assert mine and all(t["created_by"]=="alice" for t in mine), mine
 aud = c.get("/api/audit").get_json()
 assert any(a["actor"]=="alice" and a["action"]=="token_create" for a in aud), aud[:5]
 assert any(a["actor"]=="alice" and a["action"]=="fetch_denied" for a in aud), aud[:5]
+# sub-account tokens: expiry / restrictions are admin-controlled (sub can only rename/revoke own)
+assert sc.open(f"/api/tokens/{st[0]['id']}", method="PATCH", json={"expires_in_days":3650}, headers=SH).status_code == 403
+assert sc.open(f"/api/tokens/{st[0]['id']}", method="PATCH", json={"allowed_paths":""}, headers=SH).status_code == 403
+assert sc.open(f"/api/tokens/{st[0]['id']}", method="PATCH", json={"name":"alice: renamed"}, headers=SH).status_code == 200
+assert c.get(f"/api/tokens/{st[0]['id']}").get_json()["name"] == "alice: renamed"
 # sub cannot revoke admin's token, can revoke own second token
 admin_tid = [t for t in atoks if t["created_by"]=="kk"][0]["id"]
 assert sc.delete(f"/api/tokens/{admin_tid}", headers=SH).status_code == 403
@@ -484,13 +550,17 @@ assert sc.get(f"/api/tokens/{admin_tid}").status_code == 403  # cannot query oth
 r = sc.post(f"/api/secrets/{sid}/tokens", json={}, headers=SH); sub_tok2 = r.get_json()["token"]
 tid2 = [t for t in c.get("/api/secrets").get_json()[0]["tokens"] if t["created_by"]=="alice" and not t["revoked"] and t["id"]!=st[0]["id"]][0]["id"]
 assert sc.delete(f"/api/tokens/{tid2}", headers=SH).status_code == 200
+_revoked_record = next(t for t in c.get("/api/secrets").get_json()[0]["tokens"] if t["id"]==tid2)
+assert _revoked_record["revoked"] == 1 and "token" not in _revoked_record and "token_hash" not in _revoked_record
 assert sc.get("/v1/secrets", headers={"Authorization":f"Bearer {sub_tok2}"}).status_code == 401
 # rejected token never works, status shows rejected
 r = sc.post(f"/api/secrets/{sid}/tokens", json={"name":"nope"}, headers=SH); sub_tok3 = r.get_json()["token"]
 tid3 = [t for t in c.get("/api/secrets").get_json()[0]["tokens"] if t["status"]=="pending"][0]["id"]
 assert c.post(f"/api/tokens/{tid3}/reject", headers=H).status_code == 200
 assert sc.get("/v1/secrets", headers={"Authorization":f"Bearer {sub_tok3}"}).status_code == 401
-assert [t for t in sc.get("/api/secrets").get_json()[0]["tokens"] if t["id"]==tid3][0]["status"] == "rejected"
+_rejected_record = next(t for t in sc.get("/api/secrets").get_json()[0]["tokens"] if t["id"]==tid3)
+assert _rejected_record["status"] == "rejected" and _rejected_record["revoked"] == 1
+assert "token" not in _rejected_record and "token_hash" not in _rejected_record
 aud = c.get("/api/audit").get_json()
 assert any(a["action"]=="token_approve" for a in aud) and any(a["action"]=="token_reject" for a in aud)
 # admin's own token is active immediately (no approval)
@@ -583,8 +653,8 @@ assert {"invalid allowed_domains", "wildcard too broad", "invalid inject_name", 
 # Compose notification behavior is explicit in deployment documentation.
 _compose = open(os.path.join(os.path.dirname(__file__), "compose.yaml"), encoding="utf-8").read()
 _readme = open(os.path.join(os.path.dirname(__file__), "README.md"), encoding="utf-8").read()
-assert "NTFY_URL: ${NTFY_URL-http://<your-server-ip>:8095}" in _compose
-assert "Compose 未显式设置 `NTFY_URL` 时默认使用" in _readme
+assert "NTFY_URL: ${NTFY_URL-}" in _compose
+assert "Compose 默认不设置 `NTFY_URL`（通知关闭）" in _readme
 assert "rm -rf" not in _readme
 
 # revoke token
@@ -633,7 +703,7 @@ assert m.has_any_user() and c.post("/api/setup", json={"username":"evil2","passw
 # token creation rate limit per user + approve revoked pending 409
 assert c.post("/api/users", json={"username":"carol","password":"subpass123"}, headers=H).status_code == 200
 cc = m.app.test_client(); assert cc.post("/api/login", json={"username":"carol","password":"subpass123"}).status_code == 200
-CH = {"X-CSRF-Token": cc.get_cookie("csrf").value}
+CH = {"X-CSRF-Token": cc.get_cookie("okey_csrf").value}
 _codes = [cc.post(f"/api/secrets/{_dom['id']}/tokens", json={}, headers=CH).status_code for _ in range(11)]
 assert _codes[:10] == [200]*10 and _codes[10] == 429, _codes
 _pend = [t for t in c.get("/api/secrets").get_json() if t["key_name"]=="DOM_KEY"][0]["tokens"]
@@ -645,7 +715,7 @@ assert c.delete("/api/users/carol", headers=H).status_code == 200
 html2 = c.get("/").data.decode()
 for _kw in ("pendingnote","fetchon","keysave","usersave","path!='/api/password'","allowed_domains:x.allowed_domains"):
     assert _kw in html2, _kw
-assert "403 domain not allowed or token bound" in c.get("/api/help").data.decode()
+assert "403 domain/method/path not allowed" in c.get("/api/help").data.decode()
 
 # --- hermes-fix regressions ---
 # RL: peek never creates a key; peek/record trim expired keys like rate_ok
@@ -746,6 +816,9 @@ for _want in ("'=1+1", '\'=HYPERLINK("http://x")', "'+2+2", "'-3+3", "'@SUM(A1:A
     assert _want in _cells, _want
 assert not any(cell[:1] in ("=", "+", "-", "@", "\t", "\r") for cell in _cells[8:]), _cells
 assert m.csv_safe("plain") == "plain" and m.csv_safe(None) == "" and m.csv_safe("=x") == "'=x"
+for _ws in (" =1+1", "\n=1+1", "\r\n+2+2", "\t-3+3", "\n@SUM(A1)"):
+    assert m.csv_safe(_ws) == "'" + _ws, repr(_ws)
+assert m.csv_safe(" normal text ") == " normal text "
 # username rules: no pure dots / leading-trailing dot or hyphen (undeletable in UI)
 for _bad in ("..", ".", "-x", "x-", ".x", "x.", "-", "", "a b", "a/b", "x"*65):
     assert not m.valid_username(_bad), _bad
@@ -800,7 +873,7 @@ finally:
 # legacy migrated key name with hyphen (KEY-2): existing row editable/updatable,
 # brand-new hyphen key still rejected
 _c = m.db(); _nonce,_ct = m.encrypt("", "LEGACY-2", "legacy-value-1234")
-_c.execute("INSERT INTO secrets(project_id,key_name,ciphertext,nonce,last4,allowed_domains,inject_type,inject_name,created,updated,aad_scope,aad_key) VALUES(NULL,'LEGACY-2',?,?,'1234','api.example.com','bearer','Authorization',0,0,'','LEGACY-2')",(_ct,_nonce)); _c.commit(); _c.close()
+_c.execute("INSERT INTO secrets(project_id,key_name,ciphertext,nonce,allowed_domains,inject_type,inject_name,created,updated,aad_scope,aad_key) VALUES(NULL,'LEGACY-2',?,?,'api.example.com','bearer','Authorization',0,0,'','LEGACY-2')",(_ct,_nonce)); _c.commit(); _c.close()
 assert c.post("/api/secrets", json={"key_name":"LEGACY-2","value":"","allowed_domains":"api2.example.com","inject_type":"bearer","inject_name":"Authorization"}, headers=H).status_code == 200
 assert c.post("/api/secrets", json={"key_name":"LEGACY-2","value":"legacy-value-5678","allowed_domains":"api2.example.com","inject_type":"bearer","inject_name":"Authorization"}, headers=H).status_code == 200
 assert c.post("/api/secrets", json={"key_name":"NEW-KEY","value":"x123456789","allowed_domains":"api.example.com","inject_type":"bearer","inject_name":"Authorization"}, headers=H).status_code == 400
@@ -814,7 +887,10 @@ for _lang in ("en","zh"):
     _h = c.get(f"/api/help?lang={_lang}").data.decode()
     assert '"HEAD"' in _h and "http://" in _h and "400" in _h, _lang
 _html3 = c.get("/").data.decode()
-assert "filter(t=>!t.revoked&&t.status!='rejected')" in _html3
+_tokrow_html = _html3.split("function tokRow(x){",1)[1].split("function exampleHtml",1)[0]
+assert "tokItem" in _tokrow_html and "I[lang].archived" in _tokrow_html
+assert "x.tokens.filter(t=>!t.revoked&&t.status!='rejected')" not in _tokrow_html
+assert "I[lang].rejected" in _html3 and "I[lang].revokedst" in _html3 and "I[lang].expired" in _html3
 assert "mkdlg" in _html3 and "mktitle" in _html3 and "closeMk" in _html3
 assert 'id="smk"' in _html3 and "mkold" in _html3 and "mkbad" in _html3 and "body.master_key=mkv" in _html3
 assert 'id="smkfile"' in _html3 and "mkfile" in _html3 and "master_key_file" in _html3 and "FormData" in _html3
@@ -832,7 +908,7 @@ assert c.post("/api/import", data={}, headers=H,
               content_type="multipart/form-data").status_code == 400  # no file
 assert _upload(b"not a sqlite file at all").status_code == 400
 assert _upload(_bak, headers={}).status_code == 403  # CSRF required
-_bh = {"X-CSRF-Token": _bc.get_cookie("csrf").value}
+_bh = {"X-CSRF-Token": _bc.get_cookie("okey_csrf").value}
 assert _upload(_bak, headers=_bh, client=_bc).status_code == 403  # sub-account
 def _mutated_bak(sql):
     _p = os.path.join(tmp, "mut.db"); open(_p, "wb").write(_bak)
@@ -912,7 +988,7 @@ assert c.put(f"/api/secrets/{sid}", json={"allow_fetch": True}, headers=H).statu
 assert c.post("/api/users", json={"username": "carol", "password": "carolpass123"}, headers=H).status_code == 200
 _cc = m.app.test_client()
 assert _cc.post("/api/login", json={"username": "carol", "password": "carolpass123"}).status_code == 200
-_CH = {"X-CSRF-Token": _cc.get_cookie("csrf").value}
+_CH = {"X-CSRF-Token": _cc.get_cookie("okey_csrf").value}
 _r = _cc.post(f"/api/secrets/{sid}/tokens", json={"name": "carol-tok"}, headers=_CH)
 assert _r.status_code == 200, _r.data
 _carol_tok, _carol_tid = _r.get_json()["token"], _r.get_json()["token_id"]
@@ -1001,7 +1077,7 @@ assert 'threads=int(os.environ.get("THREADS","32"))' in _src
 _compose = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "compose.yaml")).read()
 # ${VAR-default} (no colon): an explicitly empty UPSTREAM_PROXY turns the
 # upstream proxy OFF instead of falling back to the default
-assert "${UPSTREAM_PROXY-http" in _compose and "${UPSTREAM_PROXY:-" not in _compose
+assert "${UPSTREAM_PROXY-}" in _compose and "${UPSTREAM_PROXY:-" not in _compose
 # dialogs live outside #mainview: opening pw/users from the log view used
 # to render 0x0 inside the hidden main view (page looked frozen)
 _html6 = c.get("/").data.decode()
@@ -1013,13 +1089,13 @@ assert _html6.index('id="mainview"') < _html6.index('id="logview"') < _html6.ind
 assert c.post("/api/users", json={"username": "dave", "password": "davepass123"}, headers=H).status_code == 200
 _dc = m.app.test_client()
 assert _dc.post("/api/login", json={"username": "dave", "password": "davepass123"}).status_code == 200
-_old_cookie = _dc.get_cookie("session").value
+_old_cookie = _dc.get_cookie("okey_session").value
 _v1 = m.db().execute("SELECT session_version FROM users WHERE username='dave'").fetchone()[0]
 assert c.delete("/api/users/dave", headers=H).status_code == 200
 assert c.post("/api/users", json={"username": "dave", "password": "otherpass123"}, headers=H).status_code == 200
 _v2 = m.db().execute("SELECT session_version FROM users WHERE username='dave'").fetchone()[0]
 assert _v1 != _v2, (_v1, _v2)
-_oc = m.app.test_client(); _oc.set_cookie("session", _old_cookie)
+_oc = m.app.test_client(); _oc.set_cookie("okey_session", _old_cookie)
 assert _oc.get("/api/me").get_json()["user"] is None
 assert c.delete("/api/users/dave", headers=H).status_code == 200
 # import cap is separate: >10MB backup reaches validation (400), while a
@@ -1042,7 +1118,7 @@ class _FakeClient2:
         _captured["extensions"] = extensions; _captured["timeout"] = timeout; return object()
     def send(self, req, stream=True): return _Up2()
     def close(self): pass
-m.httpx.Client = _FakeClient2; m._HTTP_CLIENT = None
+m.httpx.Client = _FakeClient2; m._reset_http_clients()
 m.socket.getaddrinfo = lambda *a, **kw: [(2, 1, 6, "", ("93.184.216.34", 443))]
 try:
     _r = c.post(f"/api/secrets/{sid}/tokens", json={"name": "conc-test"}, headers=H)
@@ -1072,7 +1148,7 @@ try:
     # semaphore released after the streamed response was consumed
     assert _sem.acquire(blocking=False); _sem.release()
 finally:
-    m.httpx.Client, m.socket.getaddrinfo = _real_client, _real_gai; m._HTTP_CLIENT = None
+    m.httpx.Client, m.socket.getaddrinfo = _real_client, _real_gai; m._reset_http_clients()
 
 # SSRF pinning, incl. UPSTREAM_PROXY mode: a hostname resolving to a
 # private IP (or mixed public+private) is denied even when an upstream
@@ -1081,7 +1157,7 @@ finally:
 # still the hostname.
 _real_upstream = m.UPSTREAM_PROXY
 m.UPSTREAM_PROXY = "http://127.0.0.1:7892"
-m.httpx.Client = _FakeClient2; m._HTTP_CLIENT = None
+m.httpx.Client = _FakeClient2; m._reset_http_clients()
 try:
     for _ips in ([("192.168.1.10", 443)],
                  [("93.184.216.34", 443), ("10.0.0.5", 443)],
@@ -1109,7 +1185,7 @@ try:
     assert _captured["client_kw"].get("proxy") == "http://127.0.0.1:7892", _captured
 finally:
     m.UPSTREAM_PROXY = _real_upstream
-    m.httpx.Client, m.socket.getaddrinfo = _real_client, _real_gai; m._HTTP_CLIENT = None
+    m.httpx.Client, m.socket.getaddrinfo = _real_client, _real_gai; m._reset_http_clients()
 # httpcore tunnel SNI patch: start_tls must use the hostname, not the IP
 assert m._TUNNEL_SNI_PATCHED
 class _FakeStream:
@@ -1128,7 +1204,7 @@ for _sql in ("UPDATE secrets SET allowed_domains='evil.example.com' WHERE key_na
              "DROP TABLE okey_meta",
              "ALTER TABLE secrets ADD COLUMN extra TEXT",
              "ALTER TABLE secrets ADD COLUMN gen TEXT GENERATED ALWAYS AS ('x')",
-             "UPDATE secrets SET last4='toolonglast4' WHERE key_name='API_KEY'",
+             "UPDATE secrets SET allowed_domains='evil2.example.com' WHERE key_name='API_KEY'",
              "UPDATE audit SET detail='tampered' WHERE id=(SELECT MAX(id) FROM audit)"):
     _p = os.path.join(tmp, "mut.db"); open(_p, "wb").write(_bak_r2)
     _mc = __import__("sqlite3").connect(_p); _mc.execute(_sql); _mc.commit(); _mc.close()
@@ -1137,7 +1213,7 @@ assert _upload(_bak_r2).status_code == 200
 # AAD migration preserves a custom scope with empty aad_key
 _c = m.db()
 _n2 = os.urandom(12); _ct2 = m.AES.encrypt(_n2, b"custom-scope-value", b"custom\x00CUSTOM_KEY")
-_c.execute("INSERT INTO secrets(project_id,key_name,ciphertext,nonce,last4,allowed_domains,inject_type,inject_name,created,updated,allow_fetch,aad_scope,aad_key) VALUES(NULL,'CUSTOM_KEY',?,?,'alue','api.example.com','bearer','Authorization',0,0,1,'custom','')", (_ct2, _n2))
+_c.execute("INSERT INTO secrets(project_id,key_name,ciphertext,nonce,allowed_domains,inject_type,inject_name,created,updated,allow_fetch,aad_scope,aad_key) VALUES(NULL,'CUSTOM_KEY',?,?,'api.example.com','bearer','Authorization',0,0,1,'custom','')", (_ct2, _n2))
 _c.commit(); _c.close()
 m.init_db()
 _c = m.db(); _row = _c.execute("SELECT * FROM secrets WHERE key_name='CUSTOM_KEY'").fetchone(); _c.close()
@@ -1156,14 +1232,14 @@ assert _r.status_code == 200 and _r.get_json()["revoked_tokens"] >= 1, _r.data
 _c = m.db()
 assert _c.execute("SELECT revoked FROM tokens WHERE name='legacy'").fetchone()[0] == 1; _c.close()
 # backup HMAC covers DDL: swapping the unique key_name index for a plain
-# index on last4 must be refused (signature), and even a re-signed copy
+# index on a non-unique column must be refused (signature), and even a re-signed copy
 # with that schema must be refused (unique-constraint check)
 _bak_idx = c.get("/api/export").data
 for _resign in (False, True):
     _p = os.path.join(tmp, "idx.db"); open(_p, "wb").write(_bak_idx)
     _mc = __import__("sqlite3").connect(_p)
     _mc.executescript("DROP INDEX idx_secrets_key_name;"
-                      "CREATE INDEX idx_secrets_key_name ON secrets(last4);")
+                      "CREATE INDEX idx_secrets_key_name ON secrets(ciphertext);")
     _mc.commit()
     if _resign: m._sign_backup_conn(_mc)
     _mc.close()
@@ -1233,10 +1309,53 @@ _busy.release()
 # UI: admin unconditional poll, token shown before load, blob export
 _html7 = c.get("/").data.decode()
 assert "let pend=isAdmin()||" in _html7
-assert "renderSecrets();  /* show the once-only token" in _html7
+assert "renderSecrets();" in _html7  # createTokSave renders first so the once-only token stays visible before load()
 assert "tokoverwrite" in _html7 and "downloadFile" in _html7
 assert "location.href='/api/export'" not in _html7
 assert "status!='revoked'&&newTok[x.id].status!='rejected'" in _html7
+# fix2 2026-12-28: strip shows TOKEN number, delegated tap, header sort, touch-action
+assert "function tokNoOf" in _html7 and "tokno" in _html7
+assert "slist').addEventListener('click'" in _html7 and "closest('.mobgen')" in _html7
+assert "touch-action:manipulation" in _html7 and 'data-sort="1"' in _html7
+assert "closest('#sortbtn')" in _html7
+# fix 2026-12-28: mobstrip CSS conflict scoped, fingerprint is record id only, accurate status, used-first sort
+assert "tr:not(.tokrow):not(.mobstrip){display:none" in _html7
+assert "x.last4" not in _html7.split("function renderSecrets")[1].split("function tokStatus")[0]
+assert "function fpOf(x){let n=tokNoOf(x)" in _html7
+assert "noavail" in _html7 and "I[lang].disabled" not in _html7
+assert "if(ux||uy)return (uy-ux)" in _html7
+_d8 = c.get("/api/secrets").get_json()
+assert _d8 and all("created" in r and "last4" not in r for r in _d8) and "abcd" not in json.dumps(_d8)
+# mobile strips + sort (2026-12-28): strip/fingerprint/sort wiring, secret never in list JSON
+_d7 = c.get("/api/secrets").get_json()
+assert "sk-test-1234567890abcd" not in json.dumps(_d7) and "sk-test" not in json.dumps(_d7)
+assert all("last4" not in r for r in _d7) and "sk-test-1234567890abcd" not in json.dumps(_d7)
+assert "mobStrip" in _html7 and "mobmain" in _html7 and "mobgen" in _html7 and "fpOf" in _html7
+assert "aria-expanded" in _html7 and "toggleTok" in _html7 and "openGenTok" in _html7
+assert "mobchev" not in _html7 and "▾" not in _html7.split("function mobStrip")[1].split("function tokRow")[0]  # 三角指示已按要求移除,整条点击展开不变
+assert "-webkit-touch-callout:none" in _html7 and "user-select:none" in _html7 and "-webkit-tap-highlight-color:transparent" in _html7  # 长按不选中不弹系统菜单,避免黑色长条遮挡
+assert "addEventListener('contextmenu'" in _html7 and "closest('tr.mobstrip')" in _html7
+assert "sortList" in _html7 and "toggleSort" in _html7 and 'id="sortbtn"' in _html7
+assert "let ux=x.last_used||0" in _html7 and "localeCompare" in _html7
+assert "min-height:44px" in _html7 and "focus-visible" in _html7 and "prefers-reduced-motion" in _html7
+assert "tokdetail" in _html7 and "tokfoot" in _html7
+# UI opt 2026-12-28: cfAsk dialog replaces confirm(), gen-token via tokdlg, badge/count/eye/scope present
+assert "confirm(" not in _html7 and "function cfAsk" in _html7 and 'id="cfdlg"' in _html7
+# quickwin 2026-12-28: cfdlg backdrop/title, sort header button+aria-sort, focus restore, tap targets, favicon, svg aria-hidden
+assert "dialog#cfdlg::backdrop" in _html7 and "dialog#cfdlg h3" in _html7
+assert 'id="sortheadbtn"' in _html7 and 'id="sortth"' in _html7 and "aria-sort" in _html7
+# tablet fix 2026-12-28: strips at <=900px, phone shell stays <=640px, desktop >900 truncation guard
+assert "@media(max-width:900px){.auditf" in _html7
+assert "@media(max-width:640px){header{padding:12px 16px}" in _html7
+assert "@media(min-width:901px)" in _html7 and "max-width:260px" in _html7
+assert 'aria-controls="tokrow-${x.id}"' in _html7 and 'id="tokrow-${x.id}"' in _html7
+assert "secondary tokbtn" in _html7 and "__restoreFocusSid" in _html7
+assert "getElementById('cfcancel').focus()" in _html7
+assert "min-height:40px" in _html7 and ".mobgen{flex:none;min-height:44px" in _html7
+assert 'rel="icon"' in _html7 and 'aria-hidden="true" focusable="false"' in _html7
+assert "openGenTok" in _html7 and "createTokSave" in _html7 and "tokDlgSave" in _html7
+assert 'id="pendbadge"' in _html7 and 'id="scount"' in _html7 and "svaleye" in _html7
+assert 'scope="col"' in _html7 and "exp-" not in _tokrow_html
 # audit failure does not leak the write lock; wrong master key refuses start
 _e2e7 = r"""
 import os, tempfile, time
@@ -1269,7 +1388,7 @@ os.environ["UPSTREAM_PROXY"] = ""
 import app as m
 c = m.app.test_client()
 assert c.post("/api/setup", json={"username": "kk", "password": "testpass123"}).status_code == 200
-csrf = c.get_cookie("csrf").value
+csrf = c.get_cookie("okey_csrf").value
 assert c.post("/api/secrets", json={"key_name": "K1", "value": "value-1234",
     "allowed_domains": "api.example.com", "inject_type": "bearer"},
     headers={"X-CSRF-Token": csrf}).status_code == 200
@@ -1292,7 +1411,7 @@ assert 'data-label="${I[lang].domains}"' in _html8 and "content:attr(data-label)
 assert "max-height:min(760px,calc(100dvh - 32px));overflow-y:auto" in _html8
 assert 'data-i="importwarn1"' in _html8 and 'data-i="importwarn4"' in _html8
 assert 'data-i="mkwarn1"' in _html8 and 'data-i="mkwarn3"' in _html8
-assert 'class="secondary" onclick="toggleTok' in _html8
+assert 'class="secondary tokbtn"' in _html8 and 'onclick="toggleTok' in _html8  # quickwin: tokbtn adds aria-expanded/controls/data-sid, toggle wiring unchanged
 assert 'onclick="approveTok(${t.id},this)"' in _html8 and 'class="danger bordered" onclick="rejectTok' in _html8
 assert "logfail:'日志加载失败" in _html8 and 'class="logerror"' in _html8
 assert 'onchange="toggleFetch(${x.id},this)"' in _html8 and "box.checked=!on" in _html8
@@ -1300,7 +1419,7 @@ assert "async function decideTok" in _html8 and "refreshfail" in _html8
 assert "btns.forEach(b=>b.disabled=false)" in _html8
 
 # --- auditfail regressions: rate_unrecord race, audit-fail rollback, export temp cleanup ---
-H = {"X-CSRF-Token": c.get_cookie("csrf").value}
+H = {"X-CSRF-Token": c.get_cookie("okey_csrf").value}
 # rate_unrecord removes only its own reservation, never a later failure record
 m.RL.clear()
 _r1 = m.rate_reserve([("race", 10)], 300); assert _r1
@@ -1344,7 +1463,7 @@ finally:
 # approve/revoke/delete-sub also roll back on audit failure
 assert c.post("/api/users", json={"username":"dave","password":"davepass123"}, headers=H).status_code == 200
 _dc = m.app.test_client(); assert _dc.post("/api/login", json={"username":"dave","password":"davepass123"}).status_code == 200
-DH = {"X-CSRF-Token": _dc.get_cookie("csrf").value}
+DH = {"X-CSRF-Token": _dc.get_cookie("okey_csrf").value}
 _domrow = [x for x in c.get("/api/secrets").get_json() if x["key_name"]=="DOM_KEY"][0]
 assert _dc.post(f"/api/secrets/{_domrow['id']}/tokens", json={}, headers=DH).status_code == 200
 _pend = [t for t in [x for x in c.get("/api/secrets").get_json() if x["key_name"]=="DOM_KEY"][0]["tokens"]
@@ -1398,7 +1517,7 @@ finally:
 _conn = m.db(); _ver = _conn.execute("SELECT session_version FROM users WHERE username='kk'").fetchone()[0]; _conn.close()
 _payload = f"kk.{_ver}.not-an-integer"
 _sig = m.hmac.new(m.SIGN_KEY, _payload.encode(), m.hashlib.sha256).hexdigest()
-_bad_cookie = m.app.test_client(); _bad_cookie.set_cookie("session", _payload+"."+_sig)
+_bad_cookie = m.app.test_client(); _bad_cookie.set_cookie("okey_session", _payload+"."+_sig)
 assert _bad_cookie.get("/api/me").status_code == 200
 assert _bad_cookie.get("/api/me").get_json()["user"] is None
 # The v2 length-prefix prevents delimiter-boundary collisions; legacy chains remain verifiable.
@@ -1495,7 +1614,7 @@ assert _out == b"start [REDACTED] end", _out[:60]
 # change-password race: a concurrent change during hashing wins, ours 401s
 _rc = m.app.test_client()
 assert _rc.post("/api/login", json={"username":"kk","password":"testpass123"}).status_code == 200
-_RH = {"X-CSRF-Token": _rc.get_cookie("csrf").value}
+_RH = {"X-CSRF-Token": _rc.get_cookie("okey_csrf").value}
 _real_hash = m.argon_hash
 def _hash_then_concurrent_change(pw):
     _h = _real_hash(pw)
@@ -1514,7 +1633,7 @@ assert m.app.test_client().post("/api/login", json={"username":"kk","password":"
 _dc2 = m.db(); _dc2.execute("UPDATE users SET pw_hash=?, session_version=session_version+1 WHERE username='kk'",
     (_real_hash("testpass123"),)); _dc2.commit(); _dc2.close()
 assert c.post("/api/login", json={"username":"kk","password":"testpass123"}).status_code == 200
-H = {"X-CSRF-Token": c.get_cookie("csrf").value}
+H = {"X-CSRF-Token": c.get_cookie("okey_csrf").value}
 # login race: version bumped during verify -> session born invalid
 _dc2 = m.db(); _ver0 = _dc2.execute("SELECT session_version FROM users WHERE username='kk'").fetchone()[0]; _dc2.close()
 _real_verify = m.argon_verify
@@ -1552,4 +1671,205 @@ for _kw in ("authBusy", "hasUncopiedTok", "beforeunload", "retrybtn", "startupFa
             "delUser(this.dataset.name,this)", "openUsers(this)", "tokexpire"):
     assert _kw in _html9, _kw
 assert "toast(String(e))" not in _html9
+# ntfy headers must be ASCII (emoji Title raised UnicodeEncodeError -> silent failure)
+_ntfy_calls = []; _real_post = m.httpx.post; _real_url = m.NTFY_URL
+m.NTFY_URL = "http://ntfy.test"; m.NTFY_AUTH = ""
+m.httpx.post = lambda url, **kw: _ntfy_calls.append((url, kw))
+try:
+    m._notify_send("中文通知正文 ❌", title="🔑 Okey 待审批", tags="approval")
+    m._notify_send("安全提醒", title="⚠️ Okey 安全提醒")
+finally:
+    m.httpx.post = _real_post; m.NTFY_URL = _real_url; m.NTFY_AUTH = ""
+assert len(_ntfy_calls) == 2
+for _, _kw in _ntfy_calls:
+    for _k, _v in _kw["headers"].items():
+        _v.encode("ascii")  # must not raise
+    assert _kw["content"] == _kw["content"]  # bytes
+assert _ntfy_calls[0][1]["content"] == "中文通知正文 ❌".encode()
+# --- 2026-12-27 fixes: malformed input 500s, SQLite write-lock leak, huge route ids ---
+_S = "\ud800"
+# non-ASCII CSRF header/cookie -> 403, not 500
+_r = c.post("/api/secrets", json={"key_name":"CSRF_BAD","value":"v123456789","allowed_domains":"example.com","inject_type":"bearer"},
+    headers={"X-CSRF-Token":"é"},
+    environ_base={"HTTP_COOKIE": "okey_session=" + c.get_cookie("okey_session").value + "; okey_csrf=é"})
+assert _r.status_code == 403, _r.status_code
+# non-ASCII session signature cookie -> anonymous 200, not 500
+_cx = m.app.test_client(); _cx.set_cookie("okey_session", "kk.0.1.é", domain="localhost")
+_r = _cx.get("/api/me"); assert _r.status_code == 200 and _r.get_json()["user"] is None, _r.status_code
+# surrogate username / password input -> 401/400, never 500
+_r = m.app.test_client().post("/api/login", json={"username":_S,"password":"testpass123"})
+assert _r.status_code == 401, _r.status_code
+_r = c.post("/api/secrets", json={"key_name":"SURR_KEY","value":"a"+_S,"allowed_domains":"example.com","inject_type":"bearer"}, headers=H)
+assert _r.status_code == 400, _r.status_code
+assert c.post("/api/secrets", json={"key_name":"SURR_KEY","value":"v123456789","allowed_domains":"example.com","inject_type":"bearer"}, headers=H).status_code == 200
+_sid = [x["id"] for x in c.get("/api/secrets").get_json() if x["key_name"]=="SURR_KEY"][0]
+_r = c.post(f"/api/secrets/{_sid}/tokens", json={"name":"a"+_S}, headers=H); assert _r.status_code == 400, _r.status_code
+_r = c.post(f"/api/secrets/{_sid}/tokens", json={"name":"ok"}, headers=H); assert _r.status_code == 200
+_tid = _r.get_json()["token_id"]
+_r = c.patch(f"/api/tokens/{_tid}", json={"name":"a"+_S}, headers=H); assert _r.status_code == 400, _r.status_code
+# rejected mutation must not leave the SQLite write lock behind
+assert c.post(f"/api/secrets/{_sid}/tokens", json={"name":"after"}, headers=H).status_code == 200
+_r = c.post("/api/users", json={"username":"surrsub","password":"a"+_S*20}, headers=H); assert _r.status_code == 400, _r.status_code
+_r = c.post("/api/password", json={"old_password":"testpass123","new_password":"a"+_S*20}, headers=H); assert _r.status_code == 400, _r.status_code
+# huge <int:id> route params -> 404, not SQLite OverflowError 500
+for _p, _meth, _args in (
+        ("/api/tokens/999999999999999999999999", "get", {}),
+        ("/api/tokens/999999999999999999999999", "patch", {"json":{"name":"x"}}),
+        ("/api/secrets/999999999999999999999999", "put", {"json":{"allow_fetch":True}})):
+    _kw = {"headers":H} if _meth != "get" else {}
+    _r = getattr(c, _meth)(_p, **_args, **_kw)
+    assert _r.status_code == 404, (_p, _meth, _r.status_code)
+# proxy malformed URL and surrogate string body -> 400, not 500
+_tok2 = c.post(f"/api/secrets/{_sid}/tokens", json={"name":"proxyfix"}, headers=H).get_json()["token"]
+_A = {"Authorization": "Bearer " + _tok2}
+_r = c.post("/v1/proxy", json={"secret":"SURR_KEY","url":"https://[::1/x","method":"GET"}, headers=_A)
+assert _r.status_code == 400, _r.status_code
+_real_gai3 = m.socket.getaddrinfo
+m.socket.getaddrinfo = lambda *a, **kw: [(m.socket.AF_INET, m.socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+try:
+    _r = c.post("/v1/proxy", json={"secret":"SURR_KEY","url":"https://example.com/x","method":"POST","body":"a"+_S}, headers=_A)
+finally:
+    m.socket.getaddrinfo = _real_gai3
+assert _r.status_code == 400, _r.status_code
+# exported backup must be single-file DELETE-journal (reading it later creates no -wal/-shm)
+_r = c.get("/api/export"); assert _r.status_code == 200 and _r.data[:16] == b"SQLite format 3\x00"
+_fd, _ep = tempfile.mkstemp(suffix=".db"); os.close(_fd)
+try:
+    with open(_ep, "wb") as _f: _f.write(_r.data)
+    _ec = sqlite3.connect(_ep)
+    assert _ec.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
+    _ec.close()
+finally:
+    for _s in ("", "-wal", "-shm"):
+        try: os.unlink(_ep + _s)
+        except OSError: pass
+# --- token expiry / restrictions / usage / purge / audit filters ---
+assert c.post("/api/secrets", json={"key_name":"FEAT_KEY","value":"v123456789","allowed_domains":"example.com","inject_type":"bearer"}, headers=H).status_code == 200
+_fsid = [x["id"] for x in c.get("/api/secrets").get_json() if x["key_name"]=="FEAT_KEY"][0]
+_r = c.post(f"/api/secrets/{_fsid}/tokens", json={"name":"翻译任务","expires_in_days":7,"allowed_methods":"POST","allowed_paths":"/api/v1/chat/completions"}, headers=H)
+assert _r.status_code == 200, _r.data
+_fd = _r.get_json(); _ftok = _fd["token"]; _ftid = _fd["token_id"]
+assert _fd["expires_at"] and _fd["allowed_methods"] == "POST" and _fd["allowed_paths"] == "/api/v1/chat/completions"
+# invalid restrictions rejected
+assert c.post(f"/api/secrets/{_fsid}/tokens", json={"name":"x","allowed_methods":"BOGUS"}, headers=H).status_code == 400
+assert c.post(f"/api/secrets/{_fsid}/tokens", json={"name":"x","allowed_paths":"relative/path"}, headers=H).status_code == 400
+assert c.post(f"/api/secrets/{_fsid}/tokens", json={"name":"x","expires_in_days":0}, headers=H).status_code == 400
+# method / path restrictions enforced (403 before DNS/upstream)
+_fA = {"Authorization": "Bearer " + _ftok}
+_r = c.post("/v1/proxy", json={"secret":"FEAT_KEY","url":"https://example.com/api/v1/chat/completions","method":"GET"}, headers=_fA)
+assert _r.status_code == 403 and "method" in _r.get_json()["error"], _r.data
+_r = c.post("/v1/proxy", json={"secret":"FEAT_KEY","url":"https://example.com/other","method":"POST"}, headers=_fA)
+assert _r.status_code == 403 and "path" in _r.get_json()["error"], _r.data
+_tl = [t for x in c.get("/api/secrets").get_json() if x["id"]==_fsid for t in x["tokens"] if t["id"]==_ftid][0]
+assert _tl["created_by"] == "kk" and _tl["name"] == "翻译任务" and _tl["calls"] >= 2 and _tl["last_used"] and _tl["last_ip"]
+assert _tl["fail_calls"] >= 2 and _tl["ok_calls"] == 0, _tl
+assert c.get(f"/api/tokens/{_ftid}").get_json()["expires_at"] == _fd["expires_at"]
+# PATCH extends to edit purpose/expiry/restrictions
+_r = c.post(f"/api/secrets/{_fsid}/tokens", json={"name":"editme","expires_in_days":7,"allowed_methods":"POST","allowed_paths":"/api/v1/chat/completions"}, headers=H)
+_edid = _r.get_json()["token_id"]
+_r = c.open(f"/api/tokens/{_edid}", method="PATCH", json={"name":"编辑后","expires_in_days":30,"allowed_methods":"GET,POST","allowed_paths":"/api/v1/chat/completions,/api/v1/models"}, headers=H)
+assert _r.status_code == 200, _r.data
+_t = c.get(f"/api/tokens/{_edid}").get_json()
+assert _t["name"] == "编辑后" and _t["allowed_methods"] == "GET,POST" and "/api/v1/models" in _t["allowed_paths"]
+assert _t["expires_at"] > int(time.time()) + 29*86400
+assert c.open(f"/api/tokens/{_edid}", method="PATCH", json={"expires_in_days":0}, headers=H).status_code == 200
+assert c.get(f"/api/tokens/{_edid}").get_json()["expires_at"] is None
+assert c.open(f"/api/tokens/{_edid}", method="PATCH", json={"expires_in_days":True}, headers=H).status_code == 400
+assert c.open(f"/api/tokens/{_edid}", method="PATCH", json={"foo":1}, headers=H).status_code == 400
+# dot-segment / percent-encoded path bypass attempts must be denied (403 before DNS)
+for _pu in ("https://example.com/api/v1/chat/completions/../admin",
+            "https://example.com/api/v1/chat/completions/%2e%2e/admin"):
+    _r = c.post("/v1/proxy", json={"secret":"FEAT_KEY","url":_pu,"method":"POST"}, headers=_fA)
+    assert _r.status_code == 403 and "path" in _r.get_json()["error"], (_pu, _r.status_code)
+# fetch mode must not bypass token method/path restrictions
+assert c.put(f"/api/secrets/{_fsid}", json={"allow_fetch": True}, headers=H).status_code == 200
+_r = c.get("/v1/secrets", headers=_fA)
+assert _r.status_code == 403 and "restricted" in _r.get_json()["error"], _r.data
+# unrestricted admin token fetch succeeds and counts as ok_calls
+_r = c.post(f"/api/secrets/{_fsid}/tokens", json={"name":"fetchok"}, headers=H); _fok = _r.get_json()
+_r = c.get("/v1/secrets", headers={"Authorization": "Bearer " + _fok["token"]}); assert _r.status_code == 200, _r.data
+assert c.get(f"/api/tokens/{_fok['token_id']}").get_json()["ok_calls"] >= 1
+assert c.put(f"/api/secrets/{_fsid}", json={"allow_fetch": False}, headers=H).status_code == 200
+# huge audit time filter -> 400, not SQLite OverflowError 500
+assert c.get("/api/audit?page=1&per_page=10&from=999999999999999999999999").status_code == 400
+assert c.get("/api/audit?page=1&per_page=10&to=-999999999999999999999999").status_code == 400
+# approving an already-expired pending token -> 409
+_dc11 = m.db(); _dc11.execute("INSERT INTO tokens(project_id,secret_id,token_hash,name,created,revoked,created_by,status,expires_at) VALUES(NULL,?,'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','expired pending',?,0,'kk','pending',?)", (_fsid, int(time.time())-100, int(time.time())-10)); _etid = _dc11.execute("SELECT last_insert_rowid()").fetchone()[0]; _dc11.commit(); _dc11.close()
+_r = c.post(f"/api/tokens/{_etid}/approve", headers=H); assert _r.status_code == 409 and "expired" in _r.get_json()["error"], _r.data
+# bulk purge stale tokens (expired pending + any revoked/rejected/expired)
+_r = c.post("/api/tokens/purge-expired", headers=H); assert _r.status_code == 200 and _r.get_json()["deleted"] >= 1, _r.data
+assert c.get(f"/api/tokens/{_etid}").status_code == 404
+# expired token is rejected (401) even though row stays visible for cleanup
+_dc9 = m.db(); _dc9.execute("UPDATE tokens SET expires_at=? WHERE id=?", (int(time.time())-10, _ftid)); _dc9.commit(); _dc9.close()
+_r = c.post("/v1/proxy", json={"secret":"FEAT_KEY","url":"https://example.com/api/v1/chat/completions","method":"POST"}, headers=_fA)
+assert _r.status_code == 401, _r.status_code
+# purge only after revoked/rejected/expired; expired is purgeable
+_r = c.post(f"/api/secrets/{_fsid}/tokens", json={"name":"keep"}, headers=H); _ktid = _r.get_json()["token_id"]
+_r = c.delete(f"/api/tokens/{_ktid}/purge", headers=H); assert _r.status_code == 409, _r.status_code
+assert c.delete(f"/api/tokens/{_ktid}", headers=H).status_code == 200
+_r = c.delete(f"/api/tokens/{_ktid}/purge", headers=H); assert _r.status_code == 200, _r.data
+assert c.delete(f"/api/tokens/{_ftid}/purge", headers=H).status_code == 200  # expired
+assert not any(t["id"] in (_ktid, _ftid) for x in c.get("/api/secrets").get_json() for t in x["tokens"])
+# audit filters + chain verify
+_r = c.get("/api/audit?page=1&per_page=20&action=token_delete")
+assert _r.status_code == 200 and _r.get_json()["items"] and all(x["action"].startswith("token_delete") for x in _r.get_json()["items"])
+_r = c.get("/api/audit?page=1&per_page=20&actor=kk")
+assert _r.status_code == 200 and all(x["actor"]=="kk" for x in _r.get_json()["items"])
+_r = c.get("/api/audit/verify"); assert _r.status_code == 200 and _r.get_json()["ok"] is True and _r.get_json()["total"] > 0
+# security alert threshold helper (ntfy mocked)
+_alerts = []; _orig_alert = m._notify_alert; _orig_ntfy = m.NTFY_URL
+m.NTFY_URL = "http://ntfy.test"; m._notify_alert = lambda k,t,msg: _alerts.append((k,t,msg)); m._SEC_EVENTS.clear()
+try:
+    for _i in range(5): m._note_security_event("login:9.9.9.9", 5, 300, "测试登录告警")
+finally:
+    m.NTFY_URL = _orig_ntfy; m._notify_alert = _orig_alert; m._SEC_EVENTS.clear()
+assert len(_alerts) == 1 and _alerts[0][2] == "测试登录告警", _alerts
+# malformed login bodies / non-UTF8 fields must not bypass IP rate limiting
+m.RL.clear()
+_codes = [c.post("/api/login", json={"username":"kk","password":"\ud800"}).status_code for _ in range(31)]
+assert 401 in _codes and 429 in _codes, _codes
+m.RL.clear()
+_codes = [c.post("/api/login", json=["x"]).status_code for _ in range(31)]
+assert 401 in _codes and 429 in _codes, _codes
+m.RL.clear()
+_html10 = c.get("/").data.decode()
+for _kw in ("deadOpen", "purgeTok", "tokStatus", "af_actor", "verifyAudit", "applicant", "allowed_paths", "expires_in_days", "tokdlg", "openEditTok", "renewTok", "purgeStale", "af_from", "expWarn", "tokHit", "te_exp", "purgeexp"):
+    assert _kw in _html10, _kw
+# tamper audit at the very end -> verify reports broken chain
+_dc10 = m.db(); _dc10.execute("UPDATE audit SET detail='tampered' WHERE id=1"); _dc10.commit(); _dc10.close()
+_r = c.get("/api/audit/verify"); assert _r.status_code == 200 and _r.get_json()["ok"] is False and _r.get_json()["broken_at"] == 1
+for _hl in ("en","zh"):
+    _hh = c.get(f"/api/help?lang={_hl}").data.decode()
+    for _kw in ("expires_in_days","allowed_methods","allowed_paths","created_by","/api/audit/verify","/purge"):
+        assert _kw in _hh, (_hl, _kw)
+# --- bugfix3: short-secret redaction skip / backup trailing bytes / example quotes ---
+# 1-3 char secret values produce no redaction patterns; normal text untouched
+for _short in ("a", "ab", "abc"):
+    assert m.redact_patterns(_short) == [], _short
+assert b"".join(m.redact_stream([b"banana split"], m.redact_patterns("a"))) == b"banana split"
+# >=4-char values still redact in plain / url-encoded / json-escaped / split-chunk forms
+_pats4 = m.redact_patterns("a b/c+d")
+assert _pats4, "expected patterns for >=4-char value"
+for _form in (b"xx a b/c+d yy", b"xx a%20b%2Fc%2Bd yy", b"xx a%20b%2fc%2bd yy"):
+    assert b"[REDACTED]" in b"".join(m.redact_stream([_form], _pats4)), _form
+_patsq = m.redact_patterns('x"y"z')
+assert b"[REDACTED]" in b"".join(m.redact_stream([b'xx x\\"y\\"z yy'], _patsq))
+_body4 = b"pre a b/c+d post"
+assert b"[REDACTED]" in b"".join(m.redact_stream([_body4[i:i+1] for i in range(len(_body4))], _pats4))
+# appended trailing bytes / truncated backup refused; valid export still imports
+# earlier tail cases may have bumped session_version; re-login as admin first
+assert c.post("/api/login", json={"username": "kk", "password": "testpass123"}).status_code == 200
+H3 = {"X-CSRF-Token": c.get_cookie("okey_csrf").value}
+# repair the deliberately tampered audit row from the case above, then export clean
+_dc11 = m.db(); _dc11.execute("UPDATE audit SET detail='' WHERE id=1 AND detail='tampered'"); _dc11.commit(); _dc11.close()
+_bak3 = c.get("/api/export").data
+assert len(_bak3) > 0
+assert _upload(_bak3 + b"GARBAGE", headers=H3).status_code == 400
+assert _upload(_bak3[:-10], headers=H3).status_code == 400
+assert _upload(_bak3, headers=H3).status_code == 200
+# exampleHtml builds the payload via JSON.stringify + shell single-quote escaping
+_html11 = c.get("/").data.decode()
+assert "JSON.stringify({secret:x.key_name" in _html11
+assert "replace(/'/g," in _html11 and "'\\\\''" in _html11 or "\\''" in _html11, "shell-quote escape present"
+assert "-d ${sq(payload)}" in _html11
 print("ALL TESTS PASSED")

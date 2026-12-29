@@ -1,6 +1,6 @@
 import os, json, time, hmac, hashlib, secrets as pysecrets, sqlite3, ipaddress, socket, re, base64, threading, tempfile
 from collections import OrderedDict
-from urllib.parse import quote as urlquote, quote_plus
+from urllib.parse import quote as urlquote, quote_plus, unquote
 import shlex
 from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
 from flask import Flask, request, jsonify, Response, redirect, make_response, abort, g
@@ -8,6 +8,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 import httpx
+os.umask(0o077)  # DB, -wal/-shm and snapshots must not be world-readable
 
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "okey.db")
@@ -39,6 +40,15 @@ def argon_verify(pw_hash, pw):
     with _ARGON_SEM: return ph.verify(pw_hash, pw)
 DUMMY_HASH = ph.hash("dummy-password-for-timing")
 MAX_PW_LEN = 256
+SESSION_COOKIE = "okey_session"
+CSRF_COOKIE = "okey_csrf"
+def _utf8_ok(s):
+    """Reject lone surrogates / non-UTF8 text that later crashes SQLite/UTF-8 binding."""
+    try:
+        s.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
 # Cap secret values: real API keys are far below this, and an unbounded
 # value makes response redaction (searching every chunk for the value
 # and its encodings) a CPU amplifier against the host.
@@ -75,6 +85,13 @@ def _import_body_limit():
             return err("maintenance in progress", 503)
         _INFLIGHT += 1
         g._inflight = True
+@app.before_request
+def _reject_oversized_ids():
+    # Flask's <int:...> converter accepts arbitrary precision ints; SQLite binding
+    # raises OverflowError above 2**63-1, turning these routes into 500s.
+    for _v in (request.view_args or {}).values():
+        if isinstance(_v, int) and not (0 <= _v <= 2**63 - 1):
+            return err("not found", 404)
 @app.teardown_request
 def _inflight_done(exc=None):
     global _INFLIGHT
@@ -216,7 +233,7 @@ def init_db():
     CREATE TABLE IF NOT EXISTS projects(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL,
       allow_fetch INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS secrets(id INTEGER PRIMARY KEY, project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
-      key_name TEXT NOT NULL, ciphertext BLOB NOT NULL, nonce BLOB NOT NULL, last4 TEXT NOT NULL,
+      key_name TEXT NOT NULL, ciphertext BLOB NOT NULL, nonce BLOB NOT NULL,
       allowed_domains TEXT NOT NULL DEFAULT '', inject_type TEXT NOT NULL DEFAULT 'bearer',
       inject_name TEXT NOT NULL DEFAULT 'Authorization', created INTEGER NOT NULL, updated INTEGER NOT NULL,
       allow_fetch INTEGER NOT NULL DEFAULT 0, last_used INTEGER, aad_scope TEXT NOT NULL DEFAULT '',
@@ -224,7 +241,11 @@ def init_db():
     CREATE TABLE IF NOT EXISTS tokens(id INTEGER PRIMARY KEY, project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
       secret_id INTEGER REFERENCES secrets(id) ON DELETE CASCADE,
       token_hash TEXT UNIQUE NOT NULL, name TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0,
-      created_by TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active');
+      created_by TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active',
+      expires_at INTEGER, last_used INTEGER, last_ip TEXT NOT NULL DEFAULT '',
+      calls INTEGER NOT NULL DEFAULT 0, ok_calls INTEGER NOT NULL DEFAULT 0,
+      fail_calls INTEGER NOT NULL DEFAULT 0, allowed_methods TEXT NOT NULL DEFAULT '',
+      allowed_paths TEXT NOT NULL DEFAULT '');
     CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, actor TEXT NOT NULL,
       action TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '', prev_hash TEXT NOT NULL DEFAULT '', hash TEXT NOT NULL DEFAULT '');
     """)
@@ -241,6 +262,17 @@ def init_db():
         c.execute("ALTER TABLE tokens ADD COLUMN created_by TEXT NOT NULL DEFAULT ''")
     if "status" not in tc:  # active | pending (sub-account, awaiting approval) | rejected
         c.execute("ALTER TABLE tokens ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
+    for col, ddl in [("expires_at","INTEGER"),("last_used","INTEGER"),
+                     ("last_ip","TEXT NOT NULL DEFAULT ''"),("calls","INTEGER NOT NULL DEFAULT 0"),
+                     ("allowed_methods","TEXT NOT NULL DEFAULT ''"),("allowed_paths","TEXT NOT NULL DEFAULT ''")]:
+        if col not in tc:
+            c.execute(f"ALTER TABLE tokens ADD COLUMN {col} {ddl}")
+    if "ok_calls" not in tc:
+        c.execute("ALTER TABLE tokens ADD COLUMN ok_calls INTEGER NOT NULL DEFAULT 0")
+        if "calls" in tc:
+            c.execute("UPDATE tokens SET ok_calls=calls WHERE ok_calls=0")
+    if "fail_calls" not in tc:
+        c.execute("ALTER TABLE tokens ADD COLUMN fail_calls INTEGER NOT NULL DEFAULT 0")
     uc = _cols(c, "users")
     if "role" not in uc:  # existing user(s) become admin (main account)
         c.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'admin'")
@@ -253,22 +285,32 @@ def init_db():
         c.execute("PRAGMA foreign_keys=OFF")
         c.executescript("""
         CREATE TABLE secrets_new(id INTEGER PRIMARY KEY, project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
-          key_name TEXT NOT NULL, ciphertext BLOB NOT NULL, nonce BLOB NOT NULL, last4 TEXT NOT NULL,
+          key_name TEXT NOT NULL, ciphertext BLOB NOT NULL, nonce BLOB NOT NULL,
           allowed_domains TEXT NOT NULL DEFAULT '', inject_type TEXT NOT NULL DEFAULT 'bearer',
           inject_name TEXT NOT NULL DEFAULT 'Authorization', created INTEGER NOT NULL, updated INTEGER NOT NULL,
           allow_fetch INTEGER NOT NULL DEFAULT 0, last_used INTEGER, aad_scope TEXT NOT NULL DEFAULT '',
           aad_key TEXT NOT NULL DEFAULT '');
-        INSERT INTO secrets_new SELECT id,project_id,key_name,ciphertext,nonce,last4,allowed_domains,
+        INSERT INTO secrets_new(id,project_id,key_name,ciphertext,nonce,allowed_domains,
+          inject_type,inject_name,created,updated,allow_fetch,last_used,aad_scope,aad_key)
+          SELECT id,project_id,key_name,ciphertext,nonce,allowed_domains,
           inject_type,inject_name,created,updated,allow_fetch,last_used,aad_scope,aad_key FROM secrets;
         DROP TABLE secrets; ALTER TABLE secrets_new RENAME TO secrets;
         CREATE TABLE tokens_new(id INTEGER PRIMARY KEY, project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE,
           secret_id INTEGER REFERENCES secrets(id) ON DELETE CASCADE,
           token_hash TEXT UNIQUE NOT NULL, name TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0,
-          created_by TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active');
-        INSERT INTO tokens_new SELECT id,project_id,secret_id,token_hash,name,created,revoked,created_by,status FROM tokens;
+          created_by TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active',
+          expires_at INTEGER, last_used INTEGER, last_ip TEXT NOT NULL DEFAULT '',
+          calls INTEGER NOT NULL DEFAULT 0, ok_calls INTEGER NOT NULL DEFAULT 0,
+          fail_calls INTEGER NOT NULL DEFAULT 0, allowed_methods TEXT NOT NULL DEFAULT '',
+          allowed_paths TEXT NOT NULL DEFAULT '');
+        INSERT INTO tokens_new SELECT id,project_id,secret_id,token_hash,name,created,revoked,created_by,status,
+          expires_at,last_used,last_ip,calls,ok_calls,fail_calls,allowed_methods,allowed_paths FROM tokens;
         DROP TABLE tokens; ALTER TABLE tokens_new RENAME TO tokens;
         """)
         c.execute("PRAGMA foreign_keys=ON")
+    # last4 was derived from secret plaintext: never keep it, wipe legacy values
+    if "last4" in _cols(c, "secrets"):
+        c.execute("UPDATE secrets SET last4='' WHERE last4 <> ''")
     # preserve AAD of pre-existing rows (was project name + key name) and
     # carry the project's fetch switch onto its secrets
     c.execute("""UPDATE secrets SET
@@ -359,11 +401,16 @@ def _audit_or_rollback(c, actor, action, detail=""):
     c.close()
     return False
 
-def _notify_send(message):
+def _hdr_ascii(v):
+    # HTTP header values are latin-1/ASCII; emoji/Chinese in Title raised
+    # UnicodeEncodeError inside httpx and every notification silently failed.
+    return str(v).encode("ascii", "replace").decode("ascii")
+
+def _notify_send(message, title="Okey approval", tags="approval"):
     # ntfy push to the admin; any failure is swallowed (never blocks the op)
     if not NTFY_URL: return
     try:
-        headers = {"Title": "🔑 Okey 待审批", "Priority": "4", "Tags": "approval",
+        headers = {"Title": _hdr_ascii(title), "Priority": "4", "Tags": _hdr_ascii(tags),
                    "Click": "http://<your-server-ip>:8210/"}
         if NTFY_AUTH:
             headers["Authorization"] = "Basic " + base64.b64encode(NTFY_AUTH.encode()).decode()
@@ -371,6 +418,33 @@ def _notify_send(message):
                    headers=headers, timeout=5.0)
     except Exception:
         pass
+
+_ALERT_LAST = {}
+_ALERT_LOCK = threading.Lock()
+def _notify_alert(key, title, message, cooldown=3600):
+    if not NTFY_URL: return
+    now = time.time()
+    with _ALERT_LOCK:
+        if now - _ALERT_LAST.get(key, 0) < cooldown: return
+        _ALERT_LAST[key] = now
+        if len(_ALERT_LAST) > 1000:
+            for k in list(_ALERT_LAST)[:200]: _ALERT_LAST.pop(k, None)
+    threading.Thread(target=_notify_send, args=(message, title, "warning"), daemon=True).start()
+
+_SEC_EVENTS = OrderedDict()
+def _note_security_event(key, limit, window, message):
+    """Count recent failure events per key; notify once per cooldown at threshold."""
+    if not NTFY_URL: return
+    now = time.time()
+    with _ALERT_LOCK:
+        lst = [t for t in _SEC_EVENTS.get(key, []) if now - t < window]
+        lst.append(now)
+        _SEC_EVENTS[key] = lst; _SEC_EVENTS.move_to_end(key)
+        while len(_SEC_EVENTS) > 1000:
+            _SEC_EVENTS.popitem(last=False)
+        hit = len(lst) >= limit
+    if hit:
+        _notify_alert("sec:" + key, "Okey security alert", message)
 
 _NOTIFY_LAST = {}
 def notify_token_created(username, key_name, note=""):
@@ -526,13 +600,17 @@ def sign_session(username, ver=None):
     return f"{payload}.{sig}"
 
 def current_user():
-    v = request.cookies.get("session", "")
+    v = request.cookies.get(SESSION_COOKIE, "")
     parts = v.rsplit(".", 3)
     if len(parts) != 4: return None
     username, ver, exp, sig = parts
     payload = f"{username}.{ver}.{exp}"
     good = hmac.new(SIGN_KEY, payload.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(sig, good): return None
+    try:
+        sig_ok = hmac.compare_digest(sig, good)
+    except (TypeError, UnicodeError):
+        return None  # non-ASCII cookie value is never a valid hex signature
+    if not sig_ok: return None
     try: expires = int(exp)
     except (TypeError, ValueError, OverflowError): return None
     if expires < time.time(): return None
@@ -543,10 +621,15 @@ def current_user():
 def require_user():
     u = current_user()
     if not u: abort(401)
-    if request.method in ("POST","PUT","DELETE"):
+    if request.method in ("POST","PUT","PATCH","DELETE"):
         csrf = request.headers.get("X-CSRF-Token","")
-        cookie = request.cookies.get("csrf","")
-        if not cookie or not hmac.compare_digest(csrf, cookie): abort(403)
+        cookie = request.cookies.get(CSRF_COOKIE,"")
+        if not cookie: abort(403)
+        try:
+            csrf_ok = hmac.compare_digest(csrf.encode("utf-8"), cookie.encode("utf-8"))
+        except (AttributeError, UnicodeError):
+            abort(403)
+        if not csrf_ok: abort(403)
     return u
 
 def require_admin():
@@ -575,6 +658,23 @@ def sec_headers(resp):
     resp.headers["Cache-Control"]="no-store"
     return resp
 
+@app.after_request
+def _token_outcome(resp):
+    # Count each authenticated /v1 call once as success (<400) or failure.
+    tid = getattr(g, "_tok_tid", None)
+    if not tid: return resp
+    col = "ok_calls" if resp.status_code < 400 else "fail_calls"
+    c = None
+    try:
+        c = db(); c.execute(f"UPDATE tokens SET {col}={col}+1 WHERE id=?", (tid,)); c.commit()
+    except Exception:
+        pass
+    finally:
+        if c is not None:
+            try: c.close()
+            except Exception: pass
+    return resp
+
 @app.route("/healthz")
 def healthz(): return jsonify({"ok": True})
 
@@ -582,8 +682,8 @@ def auth_response(username, extra=None, ver=None):
     body = {"ok": True, "user": username}
     if extra: body.update(extra)
     resp = make_response(jsonify(body))
-    resp.set_cookie("session", sign_session(username, ver), httponly=True, samesite="Strict", max_age=SESSION_TTL, path="/")
-    resp.set_cookie("csrf", pysecrets.token_urlsafe(24), httponly=False, samesite="Strict", max_age=SESSION_TTL, path="/")
+    resp.set_cookie(SESSION_COOKIE, sign_session(username, ver), httponly=True, samesite="Strict", max_age=SESSION_TTL, path="/")
+    resp.set_cookie(CSRF_COOKIE, pysecrets.token_urlsafe(24), httponly=False, samesite="Strict", max_age=SESSION_TTL, path="/")
     return resp
 
 @app.route("/api/setup", methods=["POST"])
@@ -603,6 +703,7 @@ def setup():
     username = d["username"].strip()
     password = d["password"]
     if not valid_username(username): return err("invalid username")
+    if not _utf8_ok(password): return err("invalid password")
     if len(password) < 8: return err("password too short")
     if len(password) > MAX_PW_LEN: return err("password too long")
     if d.get("confirm_password") is not None and d["confirm_password"] != password:
@@ -662,10 +763,18 @@ def setup():
 @app.route("/api/login", methods=["POST"])
 def login():
     d = request.get_json(silent=True) or {}
+    ip_key = "login-ip:" + (request.remote_addr or "")
     if not isinstance(d, dict) or not isinstance(d.get("username"), str) or not isinstance(d.get("password"), str):
+        # malformed bodies/non-str fields must not bypass the IP login limit
+        if not rate_ok(ip_key, 30, 300): return err("too many attempts", 429)
         return err("invalid credentials", 401)
     username = d["username"].strip()
-    ip_key = "login-ip:" + (request.remote_addr or "")
+    if not _utf8_ok(username) or not _utf8_ok(d["password"]):
+        if not rate_ok(ip_key, 30, 300): return err("too many attempts", 429)
+        audit(username[:64] if _utf8_ok(username) else "unknown", "login_failed")
+        _note_security_event("login:" + (request.remote_addr or ""), 5, 300,
+                             f"IP {request.remote_addr or ''} 5 分钟内登录失败 ≥5 次")
+        return err("invalid credentials", 401)
     acct_key = "login:" + (request.remote_addr or "") + ":" + username[:64]
     # Reserve atomically before verifying; success un-records, so only
     # failures count but concurrent failures cannot overshoot the limit.
@@ -674,6 +783,8 @@ def login():
         return err("too many attempts", 429)
     if len(d["password"]) > MAX_PW_LEN:
         audit(username[:64] or "unknown", "login_failed")
+        _note_security_event("login:" + (request.remote_addr or ""), 5, 300,
+                             f"IP {request.remote_addr or ''} 5 分钟内登录失败 ≥5 次（最后账号：{username[:32]}）")
         return err("invalid credentials", 401)
     c = db(); row = c.execute("SELECT pw_hash,session_version FROM users WHERE username=?", (username,)).fetchone(); c.close()
     try:
@@ -681,6 +792,8 @@ def login():
         if not row: raise VerifyMismatchError()
     except Exception:
         audit(username[:64] or "unknown", "login_failed")
+        _note_security_event("login:" + (request.remote_addr or ""), 5, 300,
+                             f"IP {request.remote_addr or ''} 5 分钟内登录失败 ≥5 次（最后账号：{username[:32]}）")
         return err("invalid credentials", 401)
     rate_unrecord(acct_key, reservation); rate_unrecord(ip_key, reservation)
     if not audit(username, "login"):
@@ -695,7 +808,7 @@ def logout():
     u = require_user()
     c=db(); c.execute("UPDATE users SET session_version=session_version+1 WHERE username=?",(u,)); c.commit(); c.close()
     resp = make_response(jsonify({"ok": True}))
-    resp.delete_cookie("session"); resp.delete_cookie("csrf")
+    resp.delete_cookie(SESSION_COOKIE); resp.delete_cookie(CSRF_COOKIE)
     return resp
 
 @app.route("/api/me")
@@ -711,6 +824,7 @@ def change_pw():
         return err("invalid password")
     if len(d["new_password"]) < 8: return err("password too short")
     if len(d["new_password"]) > MAX_PW_LEN or len(d["old_password"]) > MAX_PW_LEN: return err("password too long")
+    if not _utf8_ok(d["new_password"]) or not _utf8_ok(d["old_password"]): return err("invalid password")
     # failed old-password guesses are rate-limited per user+IP and audited
     rl_key = "pwchange:" + (request.remote_addr or "") + ":" + u
     reservation = rate_reserve([(rl_key, 10)], 300)
@@ -772,6 +886,42 @@ def normalize_inject(inject_type, raw_name):
         return None, "invalid inject_name"
     return name, None
 
+_TOKEN_METHODS = {"GET","POST","PUT","PATCH","DELETE","HEAD"}
+def normalize_token_methods(raw):
+    if raw is None: return "", None
+    if not isinstance(raw, str): return None, "invalid token"
+    parts = [x.strip().upper() for x in raw.split(",") if x.strip()]
+    if any(p not in _TOKEN_METHODS for p in parts): return None, "invalid token"
+    return ",".join(dict.fromkeys(parts)), None
+def normalize_token_paths(raw):
+    if raw is None: return "", None
+    if not isinstance(raw, str): return None, "invalid token"
+    out = []
+    for p in [x.strip() for x in raw.split(",") if x.strip()]:
+        if ".." in p or len(p) > 200 or not p.startswith("/") \
+                or not re.fullmatch(r"/[A-Za-z0-9._~!$&'()*+,;=:@%{}/-]*", p):
+            return None, "invalid token"
+        if p not in out: out.append(p)
+    joined = ",".join(out)
+    if len(joined) > 512: return None, "invalid token"
+    return joined, None
+def _path_allowed(path, raw):
+    for p in (raw or "").split(","):
+        p = p.strip()
+        if not p: continue
+        if p.endswith("/"):
+            if path.startswith(p): return True
+        elif path == p or path.startswith(p + "/"): return True
+    return False
+def _restricted_path_ok(raw_path, url, allowed):
+    if unquote(raw_path or "/") != (raw_path or "/"):
+        return False  # percent-encoded path could be decoded/normalized by upstream
+    try:
+        norm = httpx.URL(url).path or "/"
+    except Exception:
+        return False
+    return _path_allowed(norm, allowed)
+
 @app.route("/api/secrets", methods=["GET","POST"])
 def secrets_list():
     u = require_user(); c = db()
@@ -782,6 +932,8 @@ def secrets_list():
               for f in ("key_name","value","allowed_domains","inject_type","inject_name")):
             c.close(); return err("invalid secret")
         key = (d.get("key_name") or "").strip(); val = d.get("value") or ""
+        if not _utf8_ok(key): c.close(); return err("invalid key name")
+        if not _utf8_ok(val): c.close(); return err("invalid secret")
         if len(val.encode()) > MAX_SECRET_VALUE:
             c.close(); return err("secret value too long")
         if not key: c.close(); return err("key and value required")
@@ -807,20 +959,29 @@ def secrets_list():
         nonce, ct = encrypt("", key, val)
         now = int(time.time())
         c.execute("BEGIN IMMEDIATE")
-        c.execute("""INSERT INTO secrets(project_id,key_name,ciphertext,nonce,last4,allowed_domains,inject_type,inject_name,created,updated,aad_scope,aad_key)
-          VALUES(NULL,?,?,?,?,?,?,?,?,?,'',?) ON CONFLICT(key_name) DO UPDATE SET ciphertext=excluded.ciphertext,
-          nonce=excluded.nonce,last4=excluded.last4,allowed_domains=excluded.allowed_domains,
-          inject_type=excluded.inject_type,inject_name=excluded.inject_name,updated=excluded.updated,
-          aad_scope='',aad_key=excluded.aad_key""",
-          (key,ct,nonce,(val[-4:] if len(val)>8 else '****'),domains,d.get("inject_type","bearer"),
-           inject_name,now,now,key))
+        if "last4" in _cols(c, "secrets"):
+            c.execute("""INSERT INTO secrets(project_id,key_name,ciphertext,nonce,last4,allowed_domains,inject_type,inject_name,created,updated,aad_scope,aad_key)
+              VALUES(NULL,?,?,?,?,?,?,?,?,?,'',?) ON CONFLICT(key_name) DO UPDATE SET ciphertext=excluded.ciphertext,
+              nonce=excluded.nonce,last4='',allowed_domains=excluded.allowed_domains,
+              inject_type=excluded.inject_type,inject_name=excluded.inject_name,updated=excluded.updated,
+              aad_scope='',aad_key=excluded.aad_key""",
+              (key,ct,nonce,'',domains,d.get("inject_type","bearer"),
+               inject_name,now,now,key))
+        else:
+            c.execute("""INSERT INTO secrets(project_id,key_name,ciphertext,nonce,allowed_domains,inject_type,inject_name,created,updated,aad_scope,aad_key)
+              VALUES(NULL,?,?,?,?,?,?,?,?,'',?) ON CONFLICT(key_name) DO UPDATE SET ciphertext=excluded.ciphertext,
+              nonce=excluded.nonce,allowed_domains=excluded.allowed_domains,
+              inject_type=excluded.inject_type,inject_name=excluded.inject_name,updated=excluded.updated,
+              aad_scope='',aad_key=excluded.aad_key""",
+              (key,ct,nonce,domains,d.get("inject_type","bearer"),
+               inject_name,now,now,key))
         if not _audit_or_rollback(c, u, "secret_upsert", key):
             return err("audit unavailable", 503)
         c.commit(); c.close()
         return jsonify({"ok": True})
     admin = user_role(u) == "admin"
-    rows = c.execute("SELECT id,key_name,last4,allowed_domains,inject_type,inject_name,updated,allow_fetch,last_used FROM secrets ORDER BY key_name").fetchall()
-    toks = c.execute("SELECT id,secret_id,name,created,revoked,created_by,status FROM tokens WHERE secret_id IS NOT NULL ORDER BY id DESC").fetchall()
+    rows = c.execute("SELECT id,key_name,allowed_domains,inject_type,inject_name,created,updated,allow_fetch,last_used FROM secrets ORDER BY key_name").fetchall()
+    toks = c.execute("SELECT id,secret_id,name,created,revoked,created_by,status,expires_at,last_used,last_ip,calls,ok_calls,fail_calls,allowed_methods,allowed_paths FROM tokens WHERE secret_id IS NOT NULL ORDER BY id DESC").fetchall()
     c.close()
     by_secret = {}
     for t in toks:
@@ -829,7 +990,6 @@ def secrets_list():
     out = []
     for r in rows:
         d = dict(r)
-        if not admin: d.pop("last4", None)  # sub-accounts never see value hints
         d["tokens"] = by_secret.get(r["id"], []); out.append(d)
     return jsonify(out)
 
@@ -867,6 +1027,16 @@ def secret_tokens(sid):
     sub = user_role(u) != "admin"
     if not rate_ok("tokcreate:"+u, 10 if sub else 60, 300): c.close(); return err("too many token requests", 429)
     note = (d.get("name") or d.get("note") or "").strip()[:64]
+    if not _utf8_ok(note): c.close(); return err("invalid token")
+    expires_at = None
+    raw_days = d.get("expires_in_days")
+    if raw_days not in (None, ""):
+        if isinstance(raw_days, bool) or not isinstance(raw_days, int) or not (1 <= raw_days <= 3650):
+            c.close(); return err("invalid token")
+        expires_at = int(time.time()) + raw_days * 86400
+    allowed_methods, _me = normalize_token_methods(d.get("allowed_methods"))
+    allowed_paths, _pe = normalize_token_paths(d.get("allowed_paths"))
+    if _me or _pe: c.close(); return err("invalid token")
     if sub:  # auto-label who the token belongs to; pending until admin approves
         note = f"{u}: {note}"[:64] if note else u
     tok = "kks_" + pysecrets.token_urlsafe(32)
@@ -878,15 +1048,98 @@ def secret_tokens(sid):
     if not row: c.rollback(); c.close(); return err("not found",404)
     sub = user["role"] != "admin"
     status = "pending" if sub else "active"
-    cur = c.execute("INSERT INTO tokens(project_id,secret_id,token_hash,name,created,created_by,status) VALUES(NULL,?,?,?,?,?,?)",
-              (sid, hashlib.sha256(tok.encode()).hexdigest(), note, int(time.time()), u, status))
+    cur = c.execute("INSERT INTO tokens(project_id,secret_id,token_hash,name,created,created_by,status,expires_at,allowed_methods,allowed_paths) VALUES(NULL,?,?,?,?,?,?,?,?,?)",
+              (sid, hashlib.sha256(tok.encode()).hexdigest(), note, int(time.time()), u, status, expires_at, allowed_methods, allowed_paths))
     tid_new = cur.lastrowid
     if not _audit_or_rollback(c, u, "token_create",
                               f"{row['key_name']} ({note})" if note else row["key_name"]):
         return err("audit unavailable", 503)
     c.commit(); c.close()
     if sub: notify_token_created(u, row["key_name"], note)
-    return jsonify({"token": tok, "token_id": tid_new, "key_name": row["key_name"], "allowed_domains": row["allowed_domains"], "status": status})
+    return jsonify({"token": tok, "token_id": tid_new, "key_name": row["key_name"],
+                    "allowed_domains": row["allowed_domains"], "status": status,
+                    "expires_at": expires_at, "allowed_methods": allowed_methods,
+                    "allowed_paths": allowed_paths})
+
+@app.route("/api/tokens/<int:tid>/purge", methods=["DELETE"])
+def token_purge(tid):
+    u = require_user(); c = db()
+    row = c.execute("SELECT created_by,revoked,status,expires_at,name FROM tokens WHERE id=?",(tid,)).fetchone()
+    if not row: c.close(); return err("not found",404)
+    if user_role(u) != "admin" and row["created_by"] != u:
+        c.close(); abort(403)
+    expired = row["expires_at"] is not None and row["expires_at"] <= int(time.time())
+    if not (row["revoked"] or row["status"] == "rejected" or expired):
+        c.close(); return err("token must be revoked first",409)
+    c.execute("BEGIN IMMEDIATE")
+    c.execute("DELETE FROM tokens WHERE id=?",(tid,))
+    if not _audit_or_rollback(c, u, "token_delete", f"#{tid} {row['name']}".strip()):
+        return err("audit unavailable", 503)
+    c.commit(); c.close()
+    return jsonify({"ok": True})
+
+@app.route("/api/tokens/<int:tid>", methods=["PATCH"])
+def token_rename(tid):
+    u = require_user(); c = db()
+    d = request.get_json(silent=True) or {}
+    allowed_keys = {"name","expires_in_days","allowed_methods","allowed_paths"}
+    if not isinstance(d, dict) or not d or (set(d.keys()) - allowed_keys):
+        c.close(); return err("invalid token")
+    sets = []; vals = []; name = None
+    if "name" in d:
+        if not isinstance(d["name"], str):
+            c.close(); return err("invalid token")
+        name = d["name"].strip()
+        if not name or len(name) > 64 or not _utf8_ok(name):
+            c.close(); return err("invalid token")
+        sets.append("name=?"); vals.append(name)
+    if "expires_in_days" in d:
+        raw = d["expires_in_days"]
+        if isinstance(raw, bool):
+            c.close(); return err("invalid token")
+        if raw is None or raw == "" or raw == 0:
+            exp = None
+        elif isinstance(raw, int) and 1 <= raw <= 3650:
+            exp = int(time.time()) + raw * 86400
+        else:
+            c.close(); return err("invalid token")
+        sets.append("expires_at=?"); vals.append(exp)
+    if "allowed_methods" in d:
+        m, me = normalize_token_methods(d.get("allowed_methods"))
+        if me: c.close(); return err(me)
+        sets.append("allowed_methods=?"); vals.append(m)
+    if "allowed_paths" in d:
+        p, pe = normalize_token_paths(d.get("allowed_paths"))
+        if pe: c.close(); return err(pe)
+        sets.append("allowed_paths=?"); vals.append(p)
+    row = c.execute("SELECT created_by,name FROM tokens WHERE id=?",(tid,)).fetchone()
+    if not row: c.close(); return err("not found",404)
+    if user_role(u) != "admin" and row["created_by"] != u:
+        c.close(); abort(403)
+    if user_role(u) != "admin" and (set(d.keys()) - {"name"}):
+        # approved sub-account tokens: expiry/restrictions are admin-controlled
+        c.close(); abort(403)
+    c.execute("BEGIN IMMEDIATE")
+    c.execute(f"UPDATE tokens SET {', '.join(sets)} WHERE id=?", (*vals, tid))
+    if set(d.keys()) == {"name"}:
+        action = "token_rename"; detail = f"#{tid} {row['name']} -> {name}"
+    else:
+        action = "token_update"; detail = f"#{tid} {row['name']} fields={','.join(sorted(d.keys()))}"
+    if not _audit_or_rollback(c, u, action, detail):
+        return err("audit unavailable", 503)
+    c.commit(); c.close()
+    return jsonify({"ok": True})
+
+@app.route("/api/tokens/purge-expired", methods=["POST"])
+def tokens_purge_stale():
+    u = require_admin(); c = db(); now = int(time.time())
+    c.execute("BEGIN IMMEDIATE")
+    cur = c.execute("DELETE FROM tokens WHERE revoked=1 OR status='rejected' OR (expires_at IS NOT NULL AND expires_at <= ?)", (now,))
+    n = cur.rowcount
+    if not _audit_or_rollback(c, u, "token_delete_bulk", f"{n} stale tokens"):
+        return err("audit unavailable", 503)
+    c.commit(); c.close()
+    return jsonify({"ok": True, "deleted": n})
 
 @app.route("/api/tokens/<int:tid>", methods=["DELETE"])
 def token_del(tid):
@@ -905,9 +1158,11 @@ def token_del(tid):
 @app.route("/api/tokens/<int:tid>/approve", methods=["POST"])
 def token_approve(tid):
     u = require_admin(); c = db()
-    row = c.execute("SELECT t.status,t.created_by,s.key_name FROM tokens t LEFT JOIN secrets s ON s.id=t.secret_id WHERE t.id=?",(tid,)).fetchone()
+    row = c.execute("SELECT t.status,t.created_by,t.expires_at,s.key_name FROM tokens t LEFT JOIN secrets s ON s.id=t.secret_id WHERE t.id=?",(tid,)).fetchone()
     if not row: c.close(); return err("not found",404)
     if row["status"] != "pending": c.close(); return err("not pending",409)
+    if row["expires_at"] is not None and row["expires_at"] <= int(time.time()):
+        c.close(); return err("token expired",409)
     if row["created_by"] and not c.execute("SELECT 1 FROM users WHERE username=?",(row["created_by"],)).fetchone():
         c.close(); return err("creator no longer exists",409)
     c.execute("BEGIN IMMEDIATE")
@@ -939,7 +1194,8 @@ def token_reject(tid):
 @app.route("/api/tokens/<int:tid>", methods=["GET"])
 def token_status(tid):
     u = require_user(); c = db()
-    row = c.execute("""SELECT t.id,t.name,t.created,t.revoked,t.created_by,t.status,s.key_name
+    row = c.execute("""SELECT t.id,t.name,t.created,t.revoked,t.created_by,t.status,t.expires_at,
+      t.last_used,t.last_ip,t.calls,t.ok_calls,t.fail_calls,t.allowed_methods,t.allowed_paths,s.key_name
       FROM tokens t LEFT JOIN secrets s ON s.id=t.secret_id WHERE t.id=?""",(tid,)).fetchone(); c.close()
     if not row: return err("not found",404)
     if user_role(u) != "admin" and row["created_by"] != u: abort(403)
@@ -948,7 +1204,8 @@ def token_status(tid):
 @app.route("/api/my/tokens")
 def my_tokens():
     u = require_user(); c = db()
-    rows = c.execute("""SELECT t.id,t.name,t.created,t.revoked,t.created_by,t.status,s.key_name
+    rows = c.execute("""SELECT t.id,t.name,t.created,t.revoked,t.created_by,t.status,t.expires_at,
+      t.last_used,t.last_ip,t.calls,t.ok_calls,t.fail_calls,t.allowed_methods,t.allowed_paths,s.key_name
       FROM tokens t LEFT JOIN secrets s ON s.id=t.secret_id
       WHERE t.created_by=? ORDER BY t.id DESC""",(u,)).fetchall(); c.close()
     return jsonify([dict(r) for r in rows])
@@ -986,95 +1243,86 @@ def api_help():
 
 HELP_TEXT_EN = """Okey - AI integration guide
 ============================
-Base: http://<your-server-ip>:8210 (LAN) or http://<your-tailnet-ip>:8210 (tailnet)
-Language: English by default; send "Accept-Language: zh" or ?lang=zh for Chinese.
+Address: http://<your-server-ip>:8210 (LAN) or http://<your-tailnet-ip>:8210 (tailnet)
+Language: default English; ?lang=zh / ?lang=en or Accept-Language: zh.
 
-1. Log in (sub-account or admin)
-   POST /api/login  {"username":"<name>","password":"<pw>"}
-   Response sets cookies: session (HttpOnly) + csrf (readable).
-   Keep cookies; send header X-CSRF-Token: <csrf cookie value> on all POST/PUT/DELETE.
-   Session lasts 3h. GET /api/me -> {"user":..,"role":"admin"|"sub","needs_setup":false}
+1. Login: POST /api/login {"username":"<user>","password":"<pass>"}
+   Sets okey_session (HttpOnly) + okey_csrf cookies. Send X-CSRF-Token: <csrf> on every POST/PUT/PATCH/DELETE. Session 3h.
+   GET /api/me -> {"user":..,"role":"admin"|"sub","needs_setup":false}
 
-2. List secrets
-   GET /api/secrets -> [{id,key_name,allowed_domains,inject_type,last_used,tokens:[...]}]
-   Sub-accounts do not see secret values or last4.
+2. Secrets: GET /api/secrets -> [{id,key_name,allowed_domains,inject_type,last_used,tokens:[...]}]
+   Values are never returned here.
 
-3. Create a token (per secret)
-   POST /api/secrets/<secret_id>/tokens  {"name":"note: who for"}
-   -> {"token":"kks_...","key_name":..,"allowed_domains":..,"status":"pending"|"active"}
-   Token is shown ONCE; save it. Admin tokens are active immediately.
-   Sub-account tokens are "pending" until the admin approves (ntfy notified).
-   A pending/rejected token cannot call anything yet.
+3. Create token: POST /api/secrets/<secret_id>/tokens
+   {"name":"purpose","expires_in_days":30,"allowed_methods":"POST","allowed_paths":"/api/v1/chat/completions"}
+   Only name is required; expires_in_days 1-3650 (omit = never); methods GET/POST/PUT/PATCH/DELETE/HEAD; paths comma-separated prefixes.
+   Returns {"token":"kks_...","token_id":..,"key_name":..,"allowed_domains":..,"status":"active"|"pending","expires_at":..,"allowed_methods":..,"allowed_paths":..}
+   Token is shown ONCE. Admin tokens are active at once; sub tokens stay pending until admin approval (ntfy alert sent).
 
-4. Check approval status (poll every ~30s, do not spam)
-   GET /api/my/tokens -> your tokens with status: pending | active | rejected
-   GET /api/tokens/<token_id> -> single token status
-   Only status=active (and revoked=0) can call. If rejected, stop and tell the human.
+4. Check status: GET /api/my/tokens or GET /api/tokens/<token_id>
+   Fields: status, name, created_by (applicant), created, expires_at, last_used, last_ip, calls, ok_calls, fail_calls, allowed_methods, allowed_paths.
+   calls = authenticated /v1 attempts; ok_calls = responses <400; fail_calls = 4xx/5xx/errors.
+   Only active + revoked=0 + not expired tokens can call (expired -> 401). If rejected, stop and tell the human.
 
-5. Proxy call (secret never leaves Okey)
-   POST /v1/proxy
-   Header: Authorization: Bearer <token>
-   Body: {"secret":"<key_name>","url":"https://<allowed-domain>/path",
-          "method":"GET"|"POST"|"PUT"|"PATCH"|"DELETE"|"HEAD",
-          "headers":{...optional}, "body":{...} or "string" (optional)}
-   Okey checks the domain allowlist, injects the real secret, forwards,
-   and redacts the secret from the response. Response = upstream response.
-   Errors: 400 bad request (url must be https:// - http:// is rejected), 401 bad/inactive token,
-   403 domain not allowed or token bound to another secret, 404 secret not found.
-   Sub-account tokens are proxy-only: GET /v1/secrets (plaintext fetch) is admin-token only.
+5. Proxy call (secret stays in Okey): POST /v1/proxy with Authorization: Bearer <token>
+   Body {"secret":"<key_name>","url":"https://<allowed-domain>/path","method":"GET"|"POST"|"PUT"|"PATCH"|"DELETE"|"HEAD","headers":{...},"body":{...}|"..."}
+   Okey checks the domain allowlist, injects the secret, forwards, and redacts the secret from the response; response = upstream response.
+   Errors: 400 bad request (url must be https://, http:// rejected), 401 bad/inactive/expired token, 403 domain/method/path not allowed or wrong secret, 404 secret not found.
+   Sub-account tokens and tokens with allowed_methods/allowed_paths are proxy-only: GET /v1/secrets returns 403 (plaintext fetch is unrestricted-admin-token only).
+   With allowed_paths, paths match after URL normalization; percent-encoded paths are rejected.
 
-6. Revoke your own token
-   DELETE /api/tokens/<token_id>  (with session cookie + X-CSRF-Token)
+6. Manage tokens (cookie + X-CSRF-Token):
+   PATCH /api/tokens/<token_id> {"name":"new purpose"} (admin or creator); admins may also send expires_in_days (0/null=never), allowed_methods, allowed_paths.
+   DELETE /api/tokens/<token_id> (revoke); DELETE /api/tokens/<token_id>/purge (revoked/rejected/expired only; admin or creator).
+   POST /api/tokens/purge-expired (admin; delete all stale tokens). Approving an expired pending token -> 409.
 
-Rules for AI: never print tokens or secrets into logs/chat beyond the one
-creation response; one token per secret; if status stays pending, wait for
-the human admin to approve in the Okey UI.
+7. Admin audit:
+   GET /api/audit?page=1&per_page=50&actor=&action=&from=&to= (from/to unix seconds)
+   GET /api/audit/verify -> {"ok":bool,"total":n,"broken_at":id|null}
+
+Rules: never print tokens or secrets to logs/chat beyond the one creation response; one token per secret; wait for admin approval while pending.
 """
 
 HELP_TEXT_ZH = """Okey - AI 调用说明
 ============================
 地址: http://<your-server-ip>:8210 (局域网) 或 http://<your-tailnet-ip>:8210 (尾网)
-语言: 默认英文; 带请求头 "Accept-Language: zh" 或 ?lang=zh 返回中文, ?lang=en 返回英文。
+语言: 默认英文; ?lang=zh / ?lang=en 或 Accept-Language: zh 切换中文。
 
-1. 登录 (分账号或主账号)
-   POST /api/login  {"username":"<账号>","password":"<密码>"}
-   响应设置 cookie: session (HttpOnly) + csrf (可读)。
-   保存 cookie; 所有 POST/PUT/DELETE 带请求头 X-CSRF-Token: <csrf cookie 值>。
-   会话有效期 3 小时。GET /api/me -> {"user":..,"role":"admin"|"sub","needs_setup":false}
+1. 登录: POST /api/login {"username":"<账号>","password":"<密码>"}
+   响应设置 cookie: okey_session (HttpOnly) + okey_csrf (可读); 所有 POST/PUT/PATCH/DELETE 带 X-CSRF-Token: <csrf>; 会话 3 小时。
+   GET /api/me -> {"user":..,"role":"admin"|"sub","needs_setup":false}
 
-2. 看密钥列表
-   GET /api/secrets -> [{id,key_name,allowed_domains,inject_type,last_used,tokens:[...]}]
-   分账号看不到密钥值和末 4 位。
+2. 密钥列表: GET /api/secrets -> [{id,key_name,allowed_domains,inject_type,last_used,tokens:[...]}]
+   这里永不返回密钥值; 分账号连末 4 位也看不到。
 
-3. 建令牌 (一把密钥一个令牌)
-   POST /api/secrets/<secret_id>/tokens  {"name":"备注: 给谁用"}
-   -> {"token":"kks_...","key_name":..,"allowed_domains":..,"status":"pending"|"active"}
-   令牌只显示一次, 请保存。主账号令牌立即生效。
-   分账号令牌先是 pending 待审批, 主账号会收到 ntfy 通知, 批准后才生效。
-   pending/rejected 的令牌不能调用。
+3. 建令牌: POST /api/secrets/<secret_id>/tokens
+   {"name":"用途","expires_in_days":30,"allowed_methods":"POST","allowed_paths":"/api/v1/chat/completions"}
+   只有 name 必填; expires_in_days 1-3650 (不传=永不过期); 方法 GET/POST/PUT/PATCH/DELETE/HEAD; 路径逗号分隔前缀。
+   返回 {"token":"kks_...","token_id":..,"key_name":..,"allowed_domains":..,"status":"active"|"pending","expires_at":..,"allowed_methods":..,"allowed_paths":..}
+   令牌只显示一次。主账号令牌立即生效; 分账号令牌先 pending, 等主账号在界面批准 (会发 ntfy 通知)。
 
-4. 查审批状态 (约 30 秒查一次, 不要刷)
-   GET /api/my/tokens -> 自己的令牌和状态: pending | active | rejected
-   GET /api/tokens/<token_id> -> 单个令牌状态
-   只有 status=active 且 revoked=0 能调用。被拒绝就停下告诉管理员。
+4. 查状态: GET /api/my/tokens 或 GET /api/tokens/<token_id>
+   字段: status、name、created_by(申请人)、created、expires_at、last_used、last_ip、calls、ok_calls、fail_calls、allowed_methods、allowed_paths。
+   calls=认证过的 /v1 调用次数; ok_calls=响应 <400; fail_calls=4xx/5xx/错误。
+   只有 active 且 revoked=0 且未过期的令牌能调用 (过期返回 401)。被拒绝就停下告诉管理员。
 
-5. 代理调用 (密钥不出 Okey)
-   POST /v1/proxy
-   请求头: Authorization: Bearer <token>
-   请求体: {"secret":"<key_name>","url":"https://<白名单域名>/path",
-          "method":"GET"|"POST"|"PUT"|"PATCH"|"DELETE"|"HEAD",
-          "headers":{...可选}, "body":{...} 或 "字符串" (可选)}
-   Okey 检查域名白名单, 注入真密钥, 转发请求, 并把响应里出现的密钥打码。
-   响应就是上游响应。
-   错误: 400 请求不合法 (url 必须是 https://, http:// 会被拒绝), 401 令牌无效或未生效,
-   403 域名不在白名单或令牌绑的是别的密钥, 404 密钥不存在。
-   分账号令牌只能代理调用: GET /v1/secrets (明文取用) 只有主账号令牌能用。
+5. 代理调用 (密钥不出 Okey): POST /v1/proxy, 请求头 Authorization: Bearer <token>
+   请求体 {"secret":"<key_name>","url":"https://<白名单域名>/path","method":"GET"|"POST"|"PUT"|"PATCH"|"DELETE"|"HEAD","headers":{...},"body":{...}|"..."}
+   Okey 校验域名白名单, 注入真密钥, 转发并把响应里的密钥打码; 响应即上游响应。
+   错误: 400 请求不合法 (url 必须 https://, http:// 拒绝), 401 令牌无效/未生效/已过期, 403 域名/方法/路径不允许或绑错密钥, 404 密钥不存在。
+   分账号令牌和带 allowed_methods/allowed_paths 的受限令牌只能代理: GET /v1/secrets 返回 403 (明文取用仅限不受限的主账号令牌)。
+   设置 allowed_paths 时按 URL 规范化后的路径匹配, 百分号编码路径一律拒绝。
 
-6. 吊销自己的令牌
-   DELETE /api/tokens/<token_id>  (带 session cookie + X-CSRF-Token)
+6. 管理令牌 (需 cookie + X-CSRF-Token):
+   PATCH /api/tokens/<token_id> {"name":"新用途"} (管理员或创建者); 管理员还可传 expires_in_days (0/null=永不过期)、allowed_methods、allowed_paths。
+   DELETE /api/tokens/<token_id> (吊销); DELETE /api/tokens/<token_id>/purge (仅已吊销/已拒绝/已过期; 管理员或创建者)。
+   POST /api/tokens/purge-expired (管理员; 一次清理全部失效令牌)。过期 pending 令牌批准返回 409。
 
-AI 规矩: 除建令牌那一次响应外, 不要把令牌或密钥打印到日志/聊天里;
-一把密钥一个令牌; 状态一直 pending 就等管理员在 Okey 界面批准。
+7. 管理员审计:
+   GET /api/audit?page=1&per_page=50&actor=&action=&from=&to= (from/to 为 unix 秒)
+   GET /api/audit/verify -> {"ok":bool,"total":n,"broken_at":id|null}
+
+AI 规矩: 除建令牌那一次响应外, 不要把令牌或密钥打印到日志/聊天里; 一把密钥一个令牌; pending 状态等管理员批准。
 """
 
 HELP_TEXT = HELP_TEXT_EN
@@ -1139,6 +1387,7 @@ def export_backup():
     try:
         src = db(); dst = sqlite3.connect(path)
         src.backup(dst)
+        dst.execute("PRAGMA journal_mode=DELETE")  # single-file backup (no -wal/-shm sidecars)
         _sign_backup_conn(dst)  # sign the copy; live DB is untouched
         dst.close(); dst = None; src.close(); src = None
         with open(path, "rb") as fh: data = fh.read()
@@ -1170,7 +1419,16 @@ def _validate_backup(path):
     # accepted where init_db() migration can upgrade them.
     # Returns counts; raises ValueError with a user-facing message.
     with open(path, "rb") as fh:
-        if fh.read(16) != b"SQLite format 3\x00":
+        _hdr = fh.read(100)
+        if _hdr[:16] != b"SQLite format 3\x00":
+            raise ValueError("invalid backup file")
+        # Strict size: SQLite ignores trailing bytes, so an appended-garbage
+        # (or truncated) file would otherwise pass every content check.
+        _page_size = int.from_bytes(_hdr[16:18], "big")
+        if _page_size == 1: _page_size = 65536
+        _page_count = int.from_bytes(_hdr[28:32], "big")
+        _fsize = os.fstat(fh.fileno()).st_size
+        if _page_size <= 0 or _page_count <= 0 or _fsize != _page_size * _page_count:
             raise ValueError("invalid backup file")
     def bad(): raise ValueError("invalid backup file")
     def is_int(v): return isinstance(v, int) and not isinstance(v, bool)
@@ -1212,7 +1470,10 @@ def _validate_backup(path):
                             "last_used": "INTEGER", "aad_scope": "TEXT", "aad_key": "TEXT"},
                 "tokens": {"id": "INTEGER", "project_id": "INTEGER", "secret_id": "INTEGER",
                            "token_hash": "TEXT", "name": "TEXT", "created": "INTEGER",
-                           "revoked": "INTEGER", "created_by": "TEXT", "status": "TEXT"},
+                           "revoked": "INTEGER", "created_by": "TEXT", "status": "TEXT",
+                           "expires_at": "INTEGER", "last_used": "INTEGER", "last_ip": "TEXT",
+                           "calls": "INTEGER", "ok_calls": "INTEGER", "fail_calls": "INTEGER",
+                           "allowed_methods": "TEXT", "allowed_paths": "TEXT"},
                 "audit": {"id": "INTEGER", "ts": "INTEGER", "actor": "TEXT", "action": "TEXT",
                           "detail": "TEXT", "prev_hash": "TEXT", "hash": "TEXT"},
                 "okey_meta": {"key": "TEXT", "value": "TEXT"},
@@ -1227,7 +1488,7 @@ def _validate_backup(path):
             def cols(t): return {r[1] for r in c.execute(f"PRAGMA table_info({t})")}
             required = {
                 "users": {"username", "pw_hash"},
-                "secrets": {"id", "key_name", "ciphertext", "nonce", "last4",
+                "secrets": {"id", "key_name", "ciphertext", "nonce",
                             "allowed_domains", "inject_type", "inject_name",
                             "created", "updated"},
                 "tokens": {"id", "token_hash", "name", "created", "revoked"},
@@ -1279,7 +1540,7 @@ def _validate_backup(path):
                             or r["allow_fetch"] not in (0, 1) or not is_ts(r["created"]) \
                             or r["id"] in project_names: bad()
                     project_names[r["id"]] = r["name"]
-            # secrets: types, domains, key-name shape (legacy hyphen names
+            # secrets: types, domains, key-name shape (legacy dot/hyphen names
             # allowed; whitespace/control/'=' would break env export)
             scols = cols("secrets"); secret_ids = set(); seen_keys = set()
             rows = c.execute("SELECT * FROM secrets").fetchall()
@@ -1287,12 +1548,11 @@ def _validate_backup(path):
                 if not is_int(row["id"]) or row["id"] in secret_ids: bad()
                 secret_ids.add(row["id"])
                 if not isinstance(row["key_name"], str) or len(row["key_name"]) > 128 \
-                        or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_\-]*", row["key_name"]) \
+                        or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.\-]*", row["key_name"]) \
                         or row["key_name"] in seen_keys: bad()
                 seen_keys.add(row["key_name"])
                 if not isinstance(row["nonce"], bytes) or len(row["nonce"]) != 12 \
                         or not isinstance(row["ciphertext"], bytes) or len(row["ciphertext"]) < 16 \
-                        or not isinstance(row["last4"], str) or len(row["last4"]) > 4 \
                         or not isinstance(row["allowed_domains"], str) \
                         or normalize_domains(row["allowed_domains"])[1] \
                         or row["inject_type"] not in ("bearer", "header", "query") \
@@ -1328,6 +1588,14 @@ def _validate_backup(path):
                 if len(r["name"]) > 128: bad()
                 if "created_by" in tcols and (not isinstance(r["created_by"], str) or len(r["created_by"]) > 128): bad()
                 if "status" in tcols and r["status"] not in ("active", "pending", "rejected"): bad()
+                for col in ("expires_at", "last_used"):
+                    if col in tcols and r[col] is not None and not is_ts(r[col]): bad()
+                if "last_ip" in tcols and (not isinstance(r["last_ip"], str) or len(r["last_ip"]) > 64): bad()
+                if "calls" in tcols and not (is_int(r["calls"]) and r["calls"] >= 0): bad()
+                for col in ("ok_calls", "fail_calls"):
+                    if col in tcols and not (is_int(r[col]) and r[col] >= 0): bad()
+                for col, lim in (("allowed_methods", 64), ("allowed_paths", 512)):
+                    if col in tcols and (not isinstance(r[col], str) or len(r[col]) > lim): bad()
             # audit: full hash-chain columns with sane types (a backup
             # missing prev_hash/hash would restore into a DB where every
             # audit insert fails and proxy/fetch fail closed)
@@ -1451,7 +1719,11 @@ def import_backup():
             os.close(fd)
             src = db(); dst = sqlite3.connect(snap_path)
             src.backup(dst)
+            dst.execute("PRAGMA journal_mode=DELETE")  # single-file snapshot, no -wal/-shm on later reads
             dst.close(); dst = None; src.close(); src = None
+            for suffix in ("-wal", "-shm"):
+                try: os.unlink(snap_path + suffix)
+                except OSError: pass
             os.chmod(snap_path, 0o600)
         except Exception:
             for conn in (dst, src):
@@ -1487,6 +1759,8 @@ def import_backup():
             for suffix in ("", "-wal", "-shm"):
                 try: os.unlink(tmp + suffix)
                 except Exception: pass
+        try: _prune_pre_import_snapshots(5)
+        except Exception: pass
         _maintenance_end()
         _IMPORT_LOCK.release()
 
@@ -1502,6 +1776,7 @@ def users_manage():
         return err("invalid username or password")
     username = d["username"].strip(); password = d["password"]
     if not valid_username(username): return err("invalid username")
+    if not _utf8_ok(password): return err("invalid password")
     if len(password) < 8: return err("password too short")
     if len(password) > MAX_PW_LEN: return err("password too long")
     pw_hash = argon_hash(password)  # hash before taking the write lock
@@ -1535,27 +1810,63 @@ def user_delete(username):
 @app.route("/api/audit")
 def audit_list():
     require_admin(); c = db()
+    def _like_escape(s):
+        return "%" + s.replace("\\","\\\\").replace("%","\\%").replace("_","\\_") + "%"
+    where, params = [], []
+    actor = (request.args.get("actor") or "").strip()[:128]
+    action = (request.args.get("action") or "").strip()[:64]
+    if actor:
+        where.append("actor LIKE ? ESCAPE '\\'"); params.append(_like_escape(actor))
+    if action:
+        where.append("action LIKE ? ESCAPE '\\'"); params.append(_like_escape(action))
+    for name, op in (("from", ">="), ("to", "<=")):
+        raw = (request.args.get(name) or "").strip()
+        if raw:
+            try: v = int(raw)
+            except ValueError: c.close(); return err("invalid request")
+            if v < -2**63 or v > 2**63 - 1:
+                c.close(); return err("invalid request")
+            where.append(f"ts {op} ?"); params.append(v)
+    wsql = (" WHERE " + " AND ".join(where)) if where else ""
     if "page" not in request.args and "per_page" not in request.args:
-        rows = c.execute("SELECT id,ts,actor,action,detail FROM audit ORDER BY id DESC LIMIT 100").fetchall(); c.close()
+        rows = c.execute(f"SELECT id,ts,actor,action,detail FROM audit{wsql} ORDER BY id DESC LIMIT 100", params).fetchall(); c.close()
         return jsonify([dict(r) for r in rows])
     try:
         page = int(request.args.get("page", "1")); per_page = int(request.args.get("per_page", "50"))
     except ValueError:
         c.close(); return err("invalid page")
     page = max(1, page); per_page = min(100, max(10, per_page))
-    total = c.execute("SELECT COUNT(*) FROM audit").fetchone()[0]
+    total = c.execute(f"SELECT COUNT(*) FROM audit{wsql}", params).fetchone()[0]
     pages = max(1, (total + per_page - 1) // per_page); page = min(page, pages)
-    rows = c.execute("SELECT id,ts,actor,action,detail FROM audit ORDER BY id DESC LIMIT ? OFFSET ?",
-                     (per_page, (page - 1) * per_page)).fetchall(); c.close()
+    rows = c.execute(f"SELECT id,ts,actor,action,detail FROM audit{wsql} ORDER BY id DESC LIMIT ? OFFSET ?",
+                     params + [per_page, (page - 1) * per_page]).fetchall(); c.close()
     return jsonify({"items": [dict(r) for r in rows], "total": total,
                     "page": page, "per_page": per_page, "pages": pages})
+
+@app.route("/api/audit/verify")
+def audit_verify():
+    require_admin(); c = db()
+    rows = c.execute("SELECT id,ts,actor,action,detail,prev_hash,hash FROM audit ORDER BY id").fetchall(); c.close()
+    prev = "GENESIS"; broken = None
+    for r in rows:
+        expect = _audit_hash(prev, r["ts"], r["actor"], r["action"], r["detail"])
+        legacy = _legacy_audit_hash(prev, r["ts"], r["actor"], r["action"], r["detail"])
+        if r["prev_hash"] != prev or not (expect == r["hash"] or legacy == r["hash"]):
+            broken = r["id"]; break
+        prev = r["hash"]
+    return jsonify({"ok": broken is None, "total": len(rows), "broken_at": broken})
 
 def csv_safe(value):
     # Neutralize spreadsheet formula injection: actor/detail are attacker-
     # influenced (failed-login usernames, token notes) and the export is
     # opened in Excel/LibreOffice. csv quoting alone does not stop formulas.
+    # Also cover leading whitespace/newline before a formula character:
+    # spreadsheets trim leading blanks before deciding what a cell is.
     s = "" if value is None else str(value)
-    return "'" + s if s[:1] in ("=", "+", "-", "@", "\t", "\r") else s
+    if s[:1] in ("=", "+", "-", "@", "\t", "\r", "\n") \
+            or s.lstrip(" \t\r\n")[:1] in ("=", "+", "-", "@"):
+        return "'" + s
+    return s
 
 @app.route("/api/audit/export")
 def audit_export():
@@ -1588,15 +1899,37 @@ def auth_token():
     if tok:
         c = db()
         row = c.execute("""SELECT t.id AS tid, t.secret_id, t.project_id, t.name AS token_name, t.created_by,
+          t.expires_at, t.allowed_methods, t.allowed_paths,
           p.name AS project_name, p.allow_fetch AS project_allow_fetch
           FROM tokens t LEFT JOIN projects p ON p.id=t.project_id
-          WHERE t.token_hash=? AND t.revoked=0 AND t.status='active' AND t.secret_id IS NOT NULL""", (hashlib.sha256(tok.encode()).hexdigest(),)).fetchone()
+          WHERE t.token_hash=? AND t.revoked=0 AND t.status='active' AND t.secret_id IS NOT NULL
+            AND (t.expires_at IS NULL OR t.expires_at > ?)""",
+          (hashlib.sha256(tok.encode()).hexdigest(), int(time.time()))).fetchone()
         c.close()
     if not row:
-        if not rate_ok("v1fail:" + (request.remote_addr or ""), 60, 60): abort(429)
+        ip = request.remote_addr or ""
+        if not rate_ok("v1fail:" + ip, 60, 60): abort(429)
+        _note_security_event("v1fail:" + ip, 20, 60,
+                             f"IP {ip} 1 分钟内无效令牌请求 ≥20 次，请检查令牌是否已过期或泄露")
         return None
     if not rate_ok("tok:"+hashlib.sha256(tok.encode()).hexdigest()[:16], 600, 60): abort(429)
+    _record_token_use(row["tid"])
+    g._tok_tid = row["tid"]
     return row
+
+def _record_token_use(tid):
+    c = None
+    try:
+        c = db()
+        c.execute("UPDATE tokens SET last_used=?, last_ip=?, calls=calls+1 WHERE id=?",
+                  (int(time.time()), (request.remote_addr or "")[:64], tid))
+        c.commit()
+    except Exception:
+        pass
+    finally:
+        if c is not None:
+            try: c.close()
+            except Exception: pass
 
 def token_secret(tok_row, key_hint=""):
     """Resolve the single secret a token may use.
@@ -1630,6 +1963,9 @@ def fetch_secrets():
     if user_role(tok["created_by"]) != "admin":
         audit(tok["created_by"],"fetch_denied","sub-account token")
         return err("fetch disabled for sub-account tokens",403)
+    if tok["allowed_methods"] or tok["allowed_paths"]:
+        audit(token_actor(tok), "fetch_denied", "restricted token")
+        return err("fetch disabled for restricted token", 403)
     if tok["secret_id"]:
         row = token_secret(tok)
         if not row: return err("secret not found",404)
@@ -1697,15 +2033,48 @@ try:
 except Exception:
     _TUNNEL_SNI_PATCHED = False
 
-_HTTP_CLIENT = None
-def http_client():
-    # module-level singleton: reuse connection pool across proxy requests
-    # (httpx.Client is thread-safe); never closed per-request
-    global _HTTP_CLIENT
-    if _HTTP_CLIENT is None:
-        _HTTP_CLIENT = httpx.Client(proxy=UPSTREAM_PROXY or None, trust_env=False,
-            timeout=httpx.Timeout(120.0, connect=15.0), follow_redirects=False)
-    return _HTTP_CLIENT
+# One client (and connection pool) per origin hostname.  The request URL is
+# rewritten to the SSRF-pinned IP literal, so a single shared pool is keyed
+# by IP: two allowed domains resolving to the same IP would otherwise reuse
+# the same TLS connection, skipping certificate/SNI verification for the
+# second domain and sending its Host over a connection negotiated for the
+# first.  Per-host pools keep connection reuse within a hostname while
+# isolating different hostnames.  Idle LRU clients are closed past the cap;
+# clients with active streams are never closed mid-flight.
+_HTTP_CLIENTS = OrderedDict()
+_HTTP_CLIENTS_LOCK = threading.Lock()
+_HTTP_CLIENTS_MAX = max(1, int(os.environ.get("HTTP_CLIENT_CACHE", "128")))
+def _new_http_client():
+    return httpx.Client(proxy=UPSTREAM_PROXY or None, trust_env=False,
+        timeout=httpx.Timeout(120.0, connect=15.0), follow_redirects=False)
+def _http_client_idle(c):
+    try:
+        return all(conn.is_idle() for conn in c._transport._pool._connections)
+    except Exception:
+        return False
+def http_client(host_key=""):
+    host_key = (host_key or "").lower()
+    with _HTTP_CLIENTS_LOCK:
+        c = _HTTP_CLIENTS.get(host_key)
+        if c is not None:
+            _HTTP_CLIENTS.move_to_end(host_key)
+            return c
+        c = _new_http_client()
+        _HTTP_CLIENTS[host_key] = c
+        while len(_HTTP_CLIENTS) > _HTTP_CLIENTS_MAX:
+            victim = next((k for k in _HTTP_CLIENTS
+                           if k != host_key and _http_client_idle(_HTTP_CLIENTS[k])), None)
+            if victim is None: break
+            old = _HTTP_CLIENTS.pop(victim)
+            try: old.close()
+            except Exception: pass
+        return c
+def _reset_http_clients():
+    with _HTTP_CLIENTS_LOCK:
+        for c in list(_HTTP_CLIENTS.values()):
+            try: c.close()
+            except Exception: pass
+        _HTTP_CLIENTS.clear()
 
 def redact_stream(chunks, pats):
     # Hold back the last (longest pattern - 1) bytes of every chunk: a
@@ -1730,6 +2099,10 @@ def redact_stream(chunks, pats):
         yield buf
 
 def redact_patterns(value):
+    # Values shorter than 4 chars would redact nearly every occurrence
+    # of that substring in upstream responses (e.g. a 1-char value
+    # replaces every 'a' in the body); real API keys are far longer.
+    if not isinstance(value, str) or len(value) < 4: return []
     forms = {value, urlquote(value, safe=''), quote_plus(value, safe=''),
              json.dumps(value)[1:-1]}
     pats = []
@@ -1851,33 +2224,45 @@ def proxy():
     if raw_headers is None: raw_headers = {}
     if not isinstance(raw_headers, dict) or any(
             not isinstance(k, str) or not isinstance(v, str) or
-            not re.fullmatch(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", k)
+            not re.fullmatch(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", k) or not _utf8_ok(v) or
+            re.search(r"[\r\n\x00]", v)
             for k, v in raw_headers.items()):
         return err("invalid headers")
     body = d.get("body")
     if body is not None and not isinstance(body, (dict,list,str)):
         return err("invalid body")
     if method not in ("GET","POST","PUT","PATCH","DELETE","HEAD"): return err("invalid method")
-    parsed = urlparse(url)
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+    except ValueError:
+        return err("invalid url")
     # https only: an http target would send the injected secret in plaintext
-    if parsed.scheme != "https" or not parsed.hostname: return err("https url required")
+    if parsed.scheme != "https" or not hostname: return err("https url required")
     if parsed.username or parsed.password: return err("invalid url")
     try: port = parsed.port
     except ValueError: return err("invalid url")
     if port not in (None,443): return err("port not allowed",403)
     try:
-        ip = ipaddress.ip_address(parsed.hostname)
+        ip = ipaddress.ip_address(hostname)
         if not _ip_is_public(ip):
             return err("private target denied",403)
     except ValueError: pass
-    if parsed.hostname in ("localhost",): return err("private target denied",403)
+    if hostname in ("localhost",): return err("private target denied",403)
     row = token_secret(tok, key)
     if not row: return err("secret not found",404)
     if key and key != row["key_name"]: return err("secret not allowed for this token",403)
     key = row["key_name"]
-    if not domain_allowed(parsed.hostname, row["allowed_domains"]):
-        audit(token_actor(tok,row),"proxy_denied",f"{key} -> {parsed.hostname}")
+    if not domain_allowed(hostname, row["allowed_domains"]):
+        audit(token_actor(tok,row),"proxy_denied",f"{key} -> {hostname}")
         return err("domain not allowed",403)
+    _meths = [m for m in (tok["allowed_methods"] or "").split(",") if m]
+    if _meths and method not in _meths:
+        audit(token_actor(tok,row),"proxy_denied",f"{key} -> {hostname} method {method}")
+        return err("method not allowed for this token",403)
+    if (tok["allowed_paths"] or "") and not _restricted_path_ok(parsed.path or "/", url, tok["allowed_paths"]):
+        audit(token_actor(tok,row),"proxy_denied",f"{key} -> {hostname} path {(parsed.path or '/')[:120]}")
+        return err("path not allowed for this token",403)
     # Take the concurrency slots BEFORE DNS: getaddrinfo has no timeout,
     # so resolving first let 32 slow lookups occupy every waitress
     # thread, bypassing the per-token/global caps entirely.
@@ -1902,7 +2287,7 @@ def proxy():
         # SNI/cert validation and the Host header still use the hostname.
         # (Direct mode gets the same TOCTOU fix for free.)
         try:
-            infos = socket.getaddrinfo(parsed.hostname, port or 443, proto=socket.IPPROTO_TCP)
+            infos = socket.getaddrinfo(hostname, port or 443, proto=socket.IPPROTO_TCP)
             ips = list(dict.fromkeys(i[4][0] for i in infos))
             if not ips: return err("dns failed",502)
             pinned = None
@@ -1917,10 +2302,14 @@ def proxy():
         _inj, _ierr = normalize_inject(row["inject_type"], row["inject_name"])
         if _ierr: return err("invalid inject_name configured for this secret", 400)
         value = decrypt("", row)
-        headers = {k:v for k,v in raw_headers.items() if k.lower() not in HOP}
         inj_name = _inj if row["inject_type"] in ("bearer","header") else None
-        if inj_name:
-            headers = {k:v for k,v in headers.items() if k.lower() != inj_name.lower()}
+        headers = {}; seen = {}
+        for k, v in raw_headers.items():
+            lk = k.lower()
+            if lk in HOP or (inj_name and lk == inj_name.lower()):
+                continue
+            if lk in seen: del headers[seen[lk]]  # collapse case-variant duplicates (last wins)
+            headers[k] = v; seen[lk] = k
         if row["inject_type"] == "bearer":
             headers["Authorization"] = f"Bearer {value}"
         elif row["inject_type"] == "header":
@@ -1932,9 +2321,13 @@ def proxy():
             url = urlunparse(parsed._replace(query=urlencode(q)))
         headers["Accept-Encoding"] = "gzip, deflate"
         if isinstance(body, (dict,list)):
-            body = json.dumps(body).encode(); headers.setdefault("Content-Type","application/json")
-        elif isinstance(body, str): body = body.encode()
-        try: host_ascii = parsed.hostname.encode("idna").decode("ascii")
+            body = json.dumps(body).encode()
+            if not any(k.lower() == "content-type" for k in headers):
+                headers["Content-Type"] = "application/json"
+        elif isinstance(body, str):
+            try: body = body.encode()
+            except UnicodeEncodeError: return err("invalid body")
+        try: host_ascii = hostname.encode("idna").decode("ascii")
         except (UnicodeError, ValueError): return err("invalid url")
         headers["Host"] = host_ascii
         _pin = f"[{pinned}]" if pinned.version == 6 else str(pinned)
@@ -1952,7 +2345,7 @@ def proxy():
                 c.execute("UPDATE secrets SET last_used=? WHERE id=?", (int(time.time()), row["id"]))
                 c.commit()
             finally: c.close()
-            client = http_client()
+            client = http_client(host_ascii)
             req = client.build_request(method, pinned_url, headers=headers, content=body,
                                        timeout=httpx.Timeout(MAX_PROXY_DURATION_SECONDS,
                                                              connect=min(15.0, MAX_PROXY_DURATION_SECONDS)),
@@ -1991,10 +2384,10 @@ def index():
     return resp
 
 INDEX_HTML = r"""<!doctype html><html lang="zh"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Okey</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Okey</title><link rel="icon" href="data:image/svg+xml,<svg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 16 16%27><rect width=%2716%27 height=%2716%27 rx=%274%27 fill=%27%23171717%27/><circle cx=%278%27 cy=%278%27 r=%273%27 fill=%27%23ffffff%27/></svg>">
 <style>
-:root{color-scheme:light dark;--bg:#fafafa;--card:#fff;--text:#171717;--muted:#6b6b6b;--border:#e8e8e8;--input:#fff;--subtle:#f7f7f7;--hover:#fbfbfb;--accent:#171717;--accent-h:#333;--on-accent:#fff;--danger:#b42318;--danger-bg:#fff5f4;--ok:#287a4b;--radius:14px}
-@media(prefers-color-scheme:dark){:root{--bg:#0a0a0a;--card:#111;--text:#f5f5f5;--muted:#a3a3a3;--border:#262626;--input:#0d0d0d;--subtle:#161616;--hover:#141414;--accent:#f5f5f5;--accent-h:#d4d4d4;--on-accent:#111;--danger:#f97066;--danger-bg:#241514;--ok:#6fbf8f}}
+:root{color-scheme:light dark;--bg:#fafafa;--card:#fff;--text:#171717;--muted:#6b6b6b;--border:#e8e8e8;--input:#fff;--subtle:#f7f7f7;--hover:#fbfbfb;--accent:#171717;--accent-h:#333;--on-accent:#fff;--danger:#b42318;--danger-bg:#fff5f4;--ok:#287a4b;--warn:#b54708;--radius:14px}
+@media(prefers-color-scheme:dark){:root{--bg:#0a0a0a;--card:#111;--text:#f5f5f5;--muted:#a3a3a3;--border:#262626;--input:#0d0d0d;--subtle:#161616;--hover:#141414;--accent:#f5f5f5;--accent-h:#d4d4d4;--on-accent:#111;--danger:#f97066;--danger-bg:#241514;--ok:#6fbf8f;--warn:#f0b35a}}
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
 body{font-family:Inter,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;margin:0;background:var(--bg);color:var(--text);font-size:15px;line-height:1.6;letter-spacing:-.01em;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
@@ -2002,7 +2395,7 @@ body{font-family:Inter,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI","Pi
 header{position:sticky;top:0;z-index:5;display:flex;justify-content:space-between;align-items:center;gap:16px;padding:16px max(32px,calc((100vw - 1040px)/2));background:color-mix(in srgb,var(--bg) 88%,transparent);border-bottom:1px solid var(--border);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
 header .brand{font-weight:650;font-size:18px;letter-spacing:-.035em}
 header .actions{display:flex;gap:2px}
-.iconbtn{background:transparent;color:var(--muted);border:0;border-radius:999px;padding:8px;cursor:pointer;display:inline-flex;transition:background .15s,color .15s}
+.iconbtn{background:transparent;color:var(--muted);border:0;border-radius:999px;padding:8px;min-width:40px;min-height:40px;cursor:pointer;display:inline-flex;transition:background .15s,color .15s}
 .iconbtn:hover{background:var(--subtle);color:var(--text)}
 .iconbtn svg{width:19px;height:19px;stroke-width:1.7}
 main{padding:56px 32px 80px;max-width:1104px;margin:0 auto}
@@ -2031,12 +2424,13 @@ input::placeholder{color:var(--muted);opacity:.75}
 label.fl{display:block;font-size:12px;font-weight:550;color:var(--muted);margin-top:18px}
 .cardhead{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:22px}
 .cardhead h3{margin:0}
-dialog#keydlg,dialog#pwdlg,dialog#userdlg,dialog#mkdlg,dialog#importdlg{border:1px solid var(--border);border-radius:16px;background:var(--card);color:var(--text);padding:32px;width:min(480px,calc(100vw - 32px));max-height:min(760px,calc(100dvh - 32px));overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;box-shadow:0 24px 64px rgba(0,0,0,.12)}
-dialog#keydlg::backdrop,dialog#pwdlg::backdrop,dialog#userdlg::backdrop,dialog#mkdlg::backdrop,dialog#importdlg::backdrop{background:rgba(0,0,0,.32);backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px)}
-dialog#keydlg h3,dialog#pwdlg h3,dialog#userdlg h3,dialog#mkdlg h3,dialog#importdlg h3{font-size:17px;margin:0 0 8px}
+dialog#keydlg,dialog#pwdlg,dialog#userdlg,dialog#mkdlg,dialog#importdlg,dialog#tokdlg,dialog#tokrdlg,dialog#cfdlg{border:1px solid var(--border);border-radius:16px;background:var(--card);color:var(--text);padding:32px;width:min(480px,calc(100vw - 32px));max-height:min(760px,calc(100dvh - 32px));overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;box-shadow:0 24px 64px rgba(0,0,0,.12)}
+dialog#keydlg::backdrop,dialog#pwdlg::backdrop,dialog#userdlg::backdrop,dialog#mkdlg::backdrop,dialog#importdlg::backdrop,dialog#tokdlg::backdrop,dialog#tokrdlg::backdrop,dialog#cfdlg::backdrop{background:rgba(0,0,0,.32);backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px)}
+dialog#keydlg h3,dialog#pwdlg h3,dialog#userdlg h3,dialog#mkdlg h3,dialog#importdlg h3,dialog#tokdlg h3,dialog#tokrdlg h3,dialog#cfdlg h3{font-size:17px;margin:0 0 8px}
 .dlgbtns{display:flex;justify-content:flex-end;gap:8px;margin-top:28px;position:sticky;bottom:-32px;background:var(--card);padding:16px 0 2px}
 .warn{color:var(--danger);font-size:14px;line-height:1.6;margin:0 0 18px}.warn p{margin:0 0 8px}.warn p:first-child{font-weight:600}.warn p:last-child{margin-bottom:0}
 .logerror{color:var(--danger);padding:24px 2px;text-align:center}
+#pendingcard{border-color:color-mix(in srgb,var(--warn) 40%,var(--border));background:color-mix(in srgb,var(--warn) 4%,var(--card))}
 #search{margin:0 0 8px;padding:10px 2px;background:transparent;border:0;border-bottom:1px solid var(--border);border-radius:0}
 #search:focus{border-bottom-color:var(--text)}
 .empty{color:var(--muted);font-size:14px;padding:52px 12px;text-align:center;line-height:1.8}
@@ -2046,32 +2440,80 @@ th{color:var(--muted);font-weight:550;font-size:11px;text-transform:uppercase;le
 td,th{padding:16px 12px;border-bottom:1px solid var(--border);text-align:left;vertical-align:middle}
 tbody tr:not(.tokrow):hover{background:var(--hover)}
 th:last-child,tbody tr:not(.tokrow)>td:last-child{text-align:right;white-space:nowrap}
+th[data-sort]{cursor:pointer}.sorthead{background:none;border:0;color:inherit;font:inherit;letter-spacing:inherit;text-transform:inherit;padding:0;min-height:40px;cursor:pointer}.sorthead:hover{color:var(--accent)}th[data-sort]:hover{color:var(--accent)}
 td.mono,code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;letter-spacing:-.02em;word-break:break-all}
+th:nth-child(1),tbody tr:not(.tokrow):not(.mobstrip)>td:nth-child(1){min-width:170px;white-space:nowrap;word-break:normal}
+th:nth-child(2),tbody tr:not(.tokrow):not(.mobstrip)>td:nth-child(2){min-width:52px;white-space:nowrap;word-break:normal}
+tbody tr:not(.tokrow):not(.mobstrip)>td:nth-child(3){min-width:150px;word-break:break-all;overflow-wrap:anywhere}
+th:nth-child(5),tbody tr:not(.tokrow):not(.mobstrip)>td:nth-child(5){white-space:nowrap}
+@media(max-width:900px){td,th{padding:14px 8px}thead th:nth-child(4),tbody tr:not(.tokrow):not(.mobstrip)>td:nth-child(4){display:none}}
+@media(min-width:901px){th:nth-child(1),tbody tr:not(.tokrow):not(.mobstrip)>td:nth-child(1){min-width:0;max-width:260px;overflow:hidden;text-overflow:ellipsis}tbody tr:not(.tokrow):not(.mobstrip)>td:nth-child(3){min-width:0}}
 td .ops,.item .ops{display:inline-flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
 .tokrow td{background:var(--subtle);padding:20px 22px}
 .item{display:flex;justify-content:space-between;align-items:center;gap:14px;padding:12px 2px;border-bottom:1px solid var(--border);font-size:14px}
-.item small{color:var(--muted)}
-.item .st-ok{color:var(--ok)}.item .st-no{color:var(--muted)}
-.row{display:flex;gap:10px;align-items:center;margin-top:16px;flex-wrap:wrap}
-.row input{flex:1;min-width:180px;margin:0}.row button{flex:none}
+.item>span:first-child{flex:1;min-width:0}
+.item small{color:var(--muted);line-height:1.65}
+.item .ops{flex:none;flex-wrap:nowrap}
+.item .st-ok,.item .st-no{display:inline-block;font-size:11px;line-height:1.6;padding:1px 8px;border:1px solid var(--border);border-radius:999px;vertical-align:1px;white-space:nowrap}
+.item .st-ok{color:var(--ok);border-color:color-mix(in srgb,var(--ok) 35%,transparent)}
+.item .st-no{color:var(--muted)}
+.item .st-warn{display:inline-block;font-size:11px;line-height:1.6;padding:1px 8px;border:1px solid color-mix(in srgb,var(--warn) 45%,transparent);border-radius:999px;color:var(--warn);vertical-align:1px;white-space:nowrap}
+.pill{display:inline-block;font-size:11px;line-height:1.6;padding:1px 8px;border:1px solid var(--border);border-radius:999px;color:var(--muted);margin-top:3px}
+.row{display:flex;gap:10px;align-items:center;margin-top:10px;flex-wrap:wrap}
+.row input{flex:1 1 200px;min-width:0;margin:0}
+.row select{flex:0 0 auto;width:auto;min-width:132px;max-width:200px;margin:0}
+.row button{flex:none;white-space:nowrap}
+.adv{margin-top:12px;font-size:13px;color:var(--muted)}
+.adv summary{cursor:pointer;padding:4px 0;user-select:none}
+.adv input{display:block;width:auto;max-width:520px;margin:8px 0 0}
+.auditf{margin:0 0 8px}
+.auditf input{flex:1 1 180px}
+.auditf input[type=date]{flex:0 1 150px;width:auto}
 .toggle{display:flex;gap:10px;align-items:flex-start;font-size:13px;color:var(--muted);cursor:pointer;margin-top:18px}
 .toggle input{width:auto;margin-top:3px;flex:none;accent-color:var(--text)}
-.example{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:16px 18px;margin-top:16px}
+.tokrplain{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:14px;line-height:1.5;word-break:break-all;background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin:10px 0}.tokrhead{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:6px}.tokrhead b{font-size:14px}.example{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:16px 18px;margin-top:16px}
 .example pre{margin:8px 0;overflow-x:auto;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.65;white-space:pre-wrap;word-break:break-all}
 .example .exhead{display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted);margin-top:14px}
 .example .exhead:first-child{margin-top:0}
 .loghead{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:16px}
 #alist{font-size:13px;color:var(--muted)}
-#alist div{padding:11px 2px;border-bottom:1px solid var(--border);word-break:break-all}
+#alist>div{padding:11px 2px;border-bottom:1px solid var(--border);word-break:break-all}
+#alist>.logitem{display:grid;grid-template-columns:170px 120px minmax(0,1fr);gap:12px;align-items:start;word-break:normal}
+#alist .logtime,#alist .logactor{color:var(--muted);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#alist .logbody{color:var(--muted);word-break:break-word;line-height:1.55}
+#alist .logbody b{color:var(--text);font-weight:600;margin-right:6px}
 #login{max-width:400px;margin:13vh auto 0;background:var(--card);border:1px solid var(--border);padding:40px;border-radius:16px}
 #login .mainbtn{width:100%;padding:11px;margin-top:24px}
 .mkrow{display:flex;gap:8px;align-items:center;margin:6px 0}.mkrow input{flex:1;min-width:0;margin:0}.mkrow label.mkpick{flex:none;cursor:pointer;border:1px solid var(--border);border-radius:999px;padding:8px 14px;font-size:13px;font-weight:550;color:var(--muted);white-space:nowrap;transition:border-color .15s,color .15s}.mkrow label.mkpick:hover{border-color:var(--muted);color:var(--text)}#smkfile{display:none}
 #lerr{color:var(--danger);font-size:13px;min-height:20px;margin:12px 0 0}
 #toast{position:fixed;inset:auto;left:50%;bottom:28px;margin:0;border:0;transform:translateX(-50%) translateY(12px);background:var(--text);color:var(--bg);padding:9px 16px;border-radius:999px;font-size:13px;opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;z-index:2147483647;max-width:calc(100vw - 32px);text-align:center;box-shadow:0 12px 32px rgba(0,0,0,.14)}
 #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
-@media(max-width:640px){header{padding:12px 16px}header .brand{font-size:17px}.iconbtn{padding:8px}main{padding:28px 14px 56px}.card{padding:24px 18px;border-radius:12px;margin-bottom:14px}.cardhead{margin-bottom:18px}
-.tblwrap{overflow:visible}table{min-width:0}thead{display:none}tbody tr:not(.tokrow){display:block;border:1px solid var(--border);border-radius:12px;padding:6px 14px;margin-bottom:12px;background:var(--card)}tbody tr:not(.tokrow)>td{display:grid;grid-template-columns:88px minmax(0,1fr);gap:12px;align-items:center;padding:10px 0;border-bottom:1px solid var(--border);text-align:left;word-break:break-word}tbody tr:not(.tokrow)>td::before{content:attr(data-label);color:var(--muted);font-size:11px;font-weight:550;text-transform:uppercase;letter-spacing:.06em}tbody tr:not(.tokrow)>td:last-child{display:block;border-bottom:0;padding:12px 0}tbody tr:not(.tokrow)>td:last-child::before{content:none}td .ops{display:flex;justify-content:flex-start}td .ops button{min-height:40px;padding:8px 14px}
-tbody tr.tokrow{display:block;border:1px solid var(--border);border-radius:12px;margin:-4px 0 12px;overflow:hidden}.tokrow td{display:block;padding:16px}.item{align-items:flex-start;flex-wrap:wrap}.item .ops{margin-left:auto}.item .ops button{min-height:40px}.row{align-items:stretch}.row input{min-width:0}.row button{padding-inline:14px;min-height:42px}dialog#keydlg,dialog#pwdlg,dialog#userdlg,dialog#mkdlg,dialog#importdlg{padding:26px 22px;border-radius:14px;max-height:calc(100dvh - 24px)}.dlgbtns{bottom:-26px;flex-wrap:wrap}.dlgbtns button{min-height:42px}#login{margin:9vh 16px 0;padding:32px 24px}input,select{font-size:16px}#search{font-size:16px}}
+@media(max-width:900px){.auditf input[type=date]{flex:1 1 130px}
+.tblwrap{overflow:hidden}table{min-width:0;table-layout:fixed;width:100%}thead{display:none}tbody tr:not(.tokrow){display:block;border:1px solid var(--border);border-radius:10px;padding:2px 12px;margin-bottom:8px;background:var(--card)}tbody tr:not(.tokrow)>td{display:grid;grid-template-columns:64px minmax(0,1fr);gap:8px;align-items:center;padding:5px 0;border-bottom:1px solid var(--border);text-align:left;word-break:break-word;font-size:13.5px;line-height:1.45}tbody tr:not(.tokrow)>td::before{content:attr(data-label);color:var(--muted);font-size:11px;font-weight:550;text-transform:uppercase;letter-spacing:.06em}tbody tr:not(.tokrow)>td:last-child{display:block;border-bottom:0;padding:7px 0}tbody tr:not(.tokrow)>td:last-child::before{content:none}td .ops{display:flex;justify-content:flex-start;flex-wrap:wrap;gap:6px}td .ops button{min-height:36px;padding:6px 11px;font-size:12.5px}
+tbody tr.tokrow{display:block;border:1px solid var(--border);border-radius:10px;margin:-2px 0 8px;overflow:hidden}.tokrow td{display:block;padding:10px 12px}.empty{padding:16px 8px;font-size:13px}.item{align-items:stretch;flex-direction:column;gap:8px;flex-wrap:wrap}.item .ops{width:100%;margin-left:0;justify-content:flex-end;flex-wrap:wrap}.item .ops button{min-height:40px}.row{align-items:stretch}.row input{min-width:0}.row select{flex:1 1 140px;max-width:none}.adv input{width:100%;max-width:none}.row button{padding-inline:14px;min-height:42px}#alist>.logitem{grid-template-columns:1fr;gap:2px}#alist .logtime,#alist .logactor{display:inline;margin-right:8px}#alist .logbody{grid-column:1}
+tbody tr:not(.tokrow):not(.mobstrip){display:none!important}
+.mobstrip{display:block;max-width:100%;box-sizing:border-box;border:1px solid var(--border);border-radius:10px;margin-bottom:8px;background:var(--card);padding:0}
+.mobstrip>td{display:flex!important;flex-direction:row!important;flex-wrap:nowrap!important;align-items:center;gap:8px;padding:8px 10px!important;border-bottom:0!important;min-width:0;max-width:100%;box-sizing:border-box;overflow:hidden}
+.mobmain{flex:1;min-width:0;min-height:44px;display:block;text-align:left;background:none;border:0;padding:6px 0;color:inherit;cursor:pointer;font:inherit;-webkit-tap-highlight-color:transparent;-webkit-touch-callout:none;user-select:none;-webkit-user-select:none}.mobmain *,.mobgen *{-webkit-touch-callout:none;user-select:none;-webkit-user-select:none}
+.mobname{display:block;font-weight:600;font-size:14px;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mobmeta{display:block;color:var(--muted);font-size:11.5px;line-height:1.4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
+.mobfp{display:block;color:var(--muted);font-size:11px;font-family:ui-monospace,monospace;margin-top:1px}
+.mobgen{flex:none;min-height:44px;padding:6px 10px;font-size:12.5px;-webkit-tap-highlight-color:transparent;-webkit-touch-callout:none;user-select:none;-webkit-user-select:none}
+
+.tokrow .toktop{order:-1}.tokdetail{color:var(--muted);font-size:12.5px;line-height:1.5;margin:2px 0 8px;word-break:break-word}
+.tokrow td{display:flex;flex-direction:column}
+.tokfoot{margin-top:14px;padding-top:12px;border-top:1px solid var(--border);display:flex;gap:8px}
+.tokfoot .danger{margin-left:auto}
+}
+@media(max-width:640px){header{padding:12px 16px}header .brand{font-size:17px}.iconbtn{padding:8px}main{padding:28px 14px 56px}.card{padding:20px 14px;border-radius:12px;margin-bottom:10px}.cardhead{margin-bottom:18px}dialog#keydlg,dialog#pwdlg,dialog#userdlg,dialog#mkdlg,dialog#importdlg,dialog#tokdlg,dialog#tokrdlg,dialog#cfdlg{padding:26px 22px;border-radius:14px;max-height:calc(100dvh - 24px)}.dlgbtns{bottom:-26px;flex-wrap:wrap}.dlgbtns button{min-height:42px}#login{margin:9vh 16px 0;padding:32px 24px}input,select{font-size:16px}#search{font-size:16px}}.badge{position:absolute;top:2px;right:2px;min-width:16px;height:16px;padding:0 4px;border-radius:999px;background:var(--danger);color:#fff;font-size:10px;font-weight:700;line-height:16px;text-align:center;pointer-events:none}
+.iconbtn{position:relative;min-width:40px;min-height:40px}
+.eyewrap{display:flex;gap:8px;align-items:center}.eyewrap input{flex:1;min-width:0;margin:0}
+#scount{color:var(--muted);font-size:12.5px;margin:2px 0 10px;min-height:18px}
+.cfmsg{font-size:14px;line-height:1.65;margin:0 0 4px;word-break:break-word}
+.cfmsg b{word-break:break-all}
+.mobstrip{display:none}#sortbtn{margin:0 0 10px 8px;min-height:40px;padding:4px 10px;font-size:12.5px}
+.mobmain,.mobgen,#sortbtn{touch-action:manipulation}
+.mobmain:focus-visible,.mobgen:focus-visible,#sortbtn:focus-visible{outline:2px solid var(--accent,#2563eb);outline-offset:2px}.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px;vertical-align:1px}.dot.on{background:var(--ok)}.dot.off{background:var(--muted)}
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important}}
 </style></head>
 <body><div id="login">
@@ -2089,45 +2531,63 @@ tbody tr.tokrow{display:block;border:1px solid var(--border);border-radius:12px;
 <p id="lerr" role="alert" aria-live="assertive"></p><button id="retrybtn" class="mainbtn" style="display:none" onclick="retryShow()" data-i="retry"></button></div>
 <div id="app" style="display:none"><header><span class="brand">Okey</span>
 <span class="actions">
-<button class="iconbtn" id="usersbtn" onclick="openUsers(this)" title="" style="display:none">
-<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></button>
-<button class="iconbtn" id="logbtn" onclick="showLog()" title="">
-<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg></button>
-<button class="iconbtn" id="exportbtn" onclick="exportBackup()" title="">
-<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></button>
-<button class="iconbtn" id="importbtn" onclick="openImport()" title="" style="display:none">
-<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg></button>
-<button class="iconbtn" id="pwbtn" onclick="changePw()" title="">
-<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21 2-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0 3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg></button>
-<button class="iconbtn" id="logoutbtn" onclick="logout()" title="">
-<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg></button>
+<button class="iconbtn" id="usersbtn" onclick="openUsers(this)" title="" aria-label="分账号" style="display:none">
+<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></button>
+<button class="iconbtn" id="logbtn" onclick="showLog()" title="" aria-label="审计日志"><span class="badge" id="pendbadge" style="display:none" aria-hidden="true"></span>
+<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg></button>
+<button class="iconbtn" id="exportbtn" onclick="exportBackup()" title="" aria-label="导出备份">
+<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></button>
+<button class="iconbtn" id="importbtn" onclick="openImport()" title="" aria-label="导入备份" style="display:none">
+<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg></button>
+<button class="iconbtn" id="pwbtn" onclick="changePw()" title="" aria-label="改密码">
+<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21 2-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0 3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg></button>
+<button class="secondary" id="logoutbtn" onclick="logout()" title="" data-i="logout" style="min-height:34px;padding:6px 12px"></button>
 </span></header>
 <main>
 <div id="mainview">
-<section class="card" id="pendingcard" style="display:none"><div class="cardhead"><h3 data-i="pendinglist"></h3></div><div id="plist"></div></section>
+<section class="card" id="pendingcard" style="display:none"><div class="cardhead"><h3 data-i="pendinglist"></h3><span id="pendcount" class="pill"></span></div><div id="plist"></div></section>
 <section class="card"><div class="cardhead"><h3 data-i="secrets"></h3>
-<button id="addbtn" onclick="openAdd()" data-i="addkey"></button></div>
+<span class="ops"><button id="purgeexp" class="ghost" onclick="purgeStale(this)" data-i="purgeExpired" style="display:none"></button>
+<button id="addbtn" onclick="openAdd()" data-i="addkey"></button></span></div>
 <label class="sr-only" for="search" data-i="search"></label>
 <input id="search" oninput="renderSecrets()" placeholder="">
-<div class="tblwrap"><table><thead><tr><th data-i="key"></th><th data-i="value"></th><th data-i="domains"></th><th data-i="inject"></th><th data-i="lastused"></th><th></th></tr></thead>
+<div id="scount" role="status"></div><button id="sortbtn" type="button" class="ghost">最近调用</button>
+<div class="tblwrap"><table><thead><tr><th scope="col" data-i="key"></th><th scope="col" data-i="value"></th><th scope="col" data-i="domains"></th><th scope="col" data-i="inject"></th><th scope="col" id="sortth" aria-sort="descending"><button type="button" id="sortheadbtn" class="sorthead" data-sort="1" data-i="lastused" title="点击切换排序"></button></th><th scope="col"><span class="sr-only" data-i="ops"></span></th></tr></thead>
 <tbody id="slist"></tbody></table></div>
 <div id="sempty" class="empty" style="display:none"></div>
 </section>
 </div>
 <div id="logview" style="display:none">
-<section class="card"><div class="loghead"><h3 data-i="audit" style="margin:0"></h3><span class="ops"><button class="ghost" onclick="exportAudit()" data-i="exportlog"></button><button class="ghost" onclick="showMain()" data-i="back"></button></span></div><div id="auditstatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div><div id="alist" aria-busy="false"></div><div class="loghead" style="margin:16px 0 0"><button class="ghost" id="aprev" onclick="loadAudit(auditPage-1)" data-i="prevpage"></button><span id="apageinfo"></span><button class="ghost" id="anext" onclick="loadAudit(auditPage+1)" data-i="nextpage"></button></div></section>
+<section class="card"><div class="loghead"><h3 data-i="audit" style="margin:0"></h3><span class="ops"><button class="ghost" onclick="verifyAudit()" data-i="verifyBtn"></button><button class="ghost" onclick="exportAudit()" data-i="exportlog"></button><button class="ghost" onclick="showMain()" data-i="back"></button></span></div>
+<div class="row auditf"><label class="sr-only" for="af_actor" data-i="filterActor"></label><input id="af_actor" data-ph="filterActor" aria-label="操作人"><label class="sr-only" for="af_action" data-i="filterAction"></label><input id="af_action" data-ph="filterAction" aria-label="动作"><label class="sr-only" for="af_from" data-i="filterFrom"></label><input id="af_from" type="date" data-ph="filterFrom" aria-label="开始日期"><label class="sr-only" for="af_to" data-i="filterTo"></label><input id="af_to" type="date" data-ph="filterTo" aria-label="结束日期"><button class="secondary" onclick="loadAudit(1)" data-i="filterBtn"></button><button class="ghost" onclick="resetAuditFilter()" data-i="filterReset"></button></div>
+<div id="auditstatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div><div id="alist" aria-busy="false"></div><div class="loghead" style="margin:16px 0 0"><button class="ghost" id="aprev" onclick="loadAudit(auditPage-1)" data-i="prevpage"></button><span id="apageinfo"></span><button class="ghost" id="anext" onclick="loadAudit(auditPage+1)" data-i="nextpage"></button></div></section>
 </div>
 </main></div>
 <dialog id="keydlg" aria-labelledby="dlgtitle">
 <h3 id="dlgtitle"></h3>
 <label class="fl" for="skey" data-i="key"></label><input id="skey" placeholder="OPENROUTER_KEY" oninput="syncEdit()">
-<label class="fl" for="sval" data-i="value"></label><input id="sval" type="password" placeholder="sk-..." autocomplete="off">
+<label class="fl" for="sval" data-i="value"></label><div class="eyewrap"><input id="sval" type="password" placeholder="sk-..." autocomplete="off"><button type="button" class="ghost eyebtn" id="svaleye" onclick="toggleValVis(this)" aria-label="显示值">显示</button></div>
 <label class="fl" for="sdom" data-i="domains"></label><input id="sdom" placeholder="api.openrouter.ai">
 <label class="fl" for="sinj" data-i="inject"></label>
 <select id="sinj" onchange="syncInjName()"><option value="bearer" selected>Bearer</option><option value="header">Header</option><option value="query">Query</option></select>
 <label class="fl" for="sinjname" data-i="injectname"></label><input id="sinjname" value="Authorization" placeholder="Authorization / X-API-Key / api_key">
 <div class="dlgbtns"><button class="ghost" onclick="closeDlg()" data-i="cancel"></button>
 <button id="keysave" onclick="addSecret()" data-i="save"></button></div>
+</dialog>
+<dialog id="tokdlg" aria-labelledby="tokdlg-title">
+<h3 id="tokdlg-title" data-i="editToken"></h3>
+<label class="fl" for="te_name" data-i="purpose"></label><input id="te_name" onkeydown="if(event.key=='Enter')saveTok()">
+<label class="fl" for="te_exp" data-i="expires"></label>
+<select id="te_exp"><option value="keep" data-i="keepExpiry"></option><option value="never" data-i="expNever"></option><option value="7" data-i="exp7"></option><option value="30" data-i="exp30"></option><option value="90" data-i="exp90"></option></select>
+<label class="fl" for="te_meth" data-i="methodsLabel"></label><input id="te_meth" data-ph="methodsPh">
+<label class="fl" for="te_path" data-i="pathsLabel"></label><input id="te_path" data-ph="pathsPh">
+<div class="dlgbtns"><button class="ghost" onclick="document.getElementById('tokdlg').close()" data-i="cancel"></button>
+<button id="te_save" onclick="tokDlgSave()" data-i="save"></button></div>
+</dialog>
+<dialog id="tokrdlg" aria-labelledby="tokrdlg-title">
+<h3 id="tokrdlg-title" data-i="tokengot"></h3>
+<div id="tokrbody"></div>
+<div class="dlgbtns"><button id="tokrclose" class="ghost" onclick="document.getElementById('tokrdlg').close()" data-i="cancel"></button></div>
 </dialog>
 <dialog id="pwdlg" aria-labelledby="pwdlg-title">
 <h3 id="pwdlg-title" data-i="changepw"></h3>
@@ -2159,30 +2619,38 @@ tbody tr.tokrow{display:block;border:1px solid var(--border);border-radius:12px;
 <div class="dlgbtns"><button class="ghost" id="mkcopy" onclick="copyText(this)" data-i="copy"></button>
 <button onclick="closeMk()" data-i="mksaved"></button></div>
 </dialog>
+<dialog id="cfdlg" aria-labelledby="cf-title">
+<h3 id="cf-title" data-i="confirmTitle"></h3>
+<p class="cfmsg" id="cfmsg"></p>
+<div class="dlgbtns"><button class="ghost" id="cfcancel" data-i="cancel"></button>
+<button class="danger" id="cfok"></button></div>
+</dialog>
 <div id="toast" popover="manual" role="status" aria-live="polite" aria-atomic="true"></div>
 <script>
-let lang=(navigator.language||'').toLowerCase().startsWith('zh')?'zh':'en',secrets=[],needsSetup=false,authKnown=false,openTok=null,newTok={},autoFill=false,filledDom=null,role=null,auditPage=1,auditPages=1;function isAdmin(){return role=='admin'}
-const I={zh:{subtitle:'程序拿令牌调用，密钥不出软件',setupsub:'首次创建管理员',confirmpw:'确认密码',createadmin:'创建管理员',pwshort:'密码至少 8 位',pwmismatch:'两次密码不一致',needuser:'请填写用户名',username:'用户名',password:'密码',login:'登录',logout:'退出登录',changepw:'改密码',export:'导出备份',secrets:'密钥',search:'搜索键名…',key:'键名',value:'值',domains:'允许域名',inject:'注入方式',injectname:'自定义注入字段名',backupfile:'备份文件',loading:'加载中…',auditloaded:'审计日志已加载',networkfail:'网络请求失败，请检查网络后重试',requestfail:'请求失败，请重试',startupfail:'无法加载 Okey，请检查网络后刷新页面',lastused:'最近使用',never:'从未',addsecret:'添加 / 更新',addkey:'添加 Key',edit:'编辑',cancel:'取消',editvalue:'留空不改',save:'保存',tokens:'令牌',gentoken:'生成令牌',noteph:'备注：给谁用',audit:'审计日志',back:'返回',revoke:'吊销',del:'删除',newpw:'新密码（至少8位）',oldpw:'旧密码',nosecret:'还没有密钥，点「添加 Key」。',nomatch:'没有匹配的密钥',notoken:'还没有令牌',noaudit:'暂无日志',saved:'已保存',deleted:'已删除',revoked:'已吊销',tokengot:'令牌只显示一次，请复制',pwok:'密码已修改',confirmdel:'确定删除？',active:'有效',revokedst:'已吊销',allowfetch:'允许取用（默认关）',copy:'复制',copied:'已复制',exportnote:'备份含元数据，按敏感文件保管。主密钥单独保管，恢复需两者齐全。',callcurl:'curl 调用',callpy:'Python 调用',subaccounts:'分账号',createsub:'创建分账号',nosub:'还没有分账号',subcreated:'分账号已创建',subdeleted:'分账号已删除，令牌已吊销',pendinglist:'待审批令牌',approve:'批准',reject:'拒绝',pending:'待审批',rejected:'已拒绝',approved:'已批准',fetchon:'允许取用',fetchoff:'不取用',pendingnote:'待审批，批准后才能调用',applied:'申请',exportlog:'导出日志',prevpage:'上一页',nextpage:'下一页',mktitle:'主密钥（只显示这一次）',mkwarn1:'这是解密备份用的主密钥，只显示这一次。',mkwarn2:'请单独保管，不要和备份放一起。丢了无法恢复备份，泄露等于所有密钥泄露。',mkwarn3:'恢复时把这串 64 位十六进制存为 secrets/master.key。',mksaved:'我已保存',mkold:'旧主密钥（选填，恢复备份用）',mkbad:'旧主密钥须为 64 位十六进制，或选 .key 文件',mkfile:'选 .key 文件',import:'导入备份',importwarn1:'导入会覆盖当前密钥、令牌和日志。',importwarn2:'备份里的已吊销令牌可能复活；创建者不是当前账号的令牌会被吊销。',importwarn3:'当前账号、密码和登录状态保留，备份里的账号不导入。恢复前会自动备份当前库。',importwarn4:'当前主密钥必须能解密备份，否则拒绝导入。',importgo:'导入恢复',importpick:'请选择备份文件',importok:'导入成功，正在刷新',importauditwarn:'导入成功，但审计日志写入失败，正在刷新',auditwarn:'审计日志写入失败',loadfail:'刷新失败，新令牌已显示在下方请先复制',tokoverwrite:'已有未复制的新令牌，生成新的会覆盖它，确定？',exportfail:'导出失败',logfail:'日志加载失败，请重试',refreshfail:'操作成功，但刷新失败，请手动刷新',retry:'重试',tokexpire:'登录已失效：新令牌未复制前请勿刷新页面，复制后重新登录'},
-en:{subtitle:'Apps call with tokens; secrets stay here',setupsub:'Create the admin account',confirmpw:'Confirm password',createadmin:'Create admin',pwshort:'Password must be at least 8 characters',pwmismatch:'Passwords do not match',needuser:'Enter a username',username:'Username',password:'Password',login:'Login',logout:'Log out',changepw:'Change password',export:'Export backup',secrets:'Secrets',search:'Search keys…',key:'Key',value:'Value',domains:'Allowed domains',inject:'Inject via',injectname:'Custom header/query name',backupfile:'Backup file',loading:'Loading…',auditloaded:'Audit log loaded',networkfail:'Network request failed. Check your connection and try again.',requestfail:'Request failed. Please try again.',startupfail:'Could not load Okey. Check your connection, then refresh the page.',lastused:'Last used',never:'Never',addsecret:'Add / update',addkey:'Add Key',edit:'Edit',cancel:'Cancel',editvalue:'Leave blank to keep',save:'Save',tokens:'Tokens',gentoken:'Generate token',noteph:'Note: who for',audit:'Audit log',back:'Back',revoke:'Revoke',del:'Delete',newpw:'New password (8+)',oldpw:'Old password',nosecret:'No secrets yet. Click Add Key.',nomatch:'No matching secrets',notoken:'No tokens yet',noaudit:'No log entries',saved:'Saved',deleted:'Deleted',revoked:'Revoked',tokengot:'Shown once — copy it now',pwok:'Password changed',confirmdel:'Delete for sure?',active:'active',revokedst:'revoked',allowfetch:'Allow fetch (off by default)',copy:'Copy',copied:'Copied',exportnote:'Backup contains metadata; treat as sensitive. Keep the master key separately; restore needs both.',callcurl:'curl',callpy:'Python',subaccounts:'Sub-accounts',createsub:'Create sub-account',nosub:'No sub-accounts yet',subcreated:'Sub-account created',subdeleted:'Sub-account deleted, tokens revoked',pendinglist:'Pending tokens',approve:'Approve',reject:'Reject',pending:'pending',rejected:'rejected',approved:'Approved',fetchon:'fetch on',fetchoff:'fetch off',pendingnote:'Pending approval — usable after admin approves',applied:'applied',exportlog:'Export log',prevpage:'Previous',nextpage:'Next',mktitle:'Master key (shown only once)',mkwarn1:'This master key decrypts your backups. It is shown only once.',mkwarn2:'Store it separately from the backup. Losing it makes backups unrecoverable; leaking it exposes every secret.',mkwarn3:'To restore, save this 64-char hex string as secrets/master.key.',mksaved:'I saved it',mkold:'Old master key (optional, for restore)',mkbad:'Old master key must be 64 hex chars, or pick a .key file',mkfile:'Pick .key file',import:'Import backup',importwarn1:'Importing overwrites current secrets, tokens and log.',importwarn2:'Revoked tokens in the backup may come back; tokens whose creator is not a current account are revoked.',importwarn3:'Current accounts, passwords and login session are kept. Backup accounts are not imported, and the current database is auto-backed-up first.',importwarn4:'The current master key must decrypt the backup or the import is refused.',importgo:'Import & restore',importpick:'Choose a backup file',importok:'Imported, refreshing',importauditwarn:'Imported, but audit log write failed; refreshing',auditwarn:'Audit log write failed',loadfail:'Refresh failed — the new token is shown below, copy it first',tokoverwrite:'An uncopied new token is shown; generating another replaces it. Continue?',exportfail:'Export failed',logfail:'Could not load the log. Please retry.',refreshfail:'Done, but refresh failed. Please refresh manually.',retry:'Retry',tokexpire:'Session expired: copy the new token before refreshing, then log in again'}};
+let lang=(navigator.language||'').toLowerCase().startsWith('zh')?'zh':'en',secrets=[],needsSetup=false,authKnown=false,openTok=null,newTok={},autoFill=false,filledDom=null,role=null,auditPage=1,auditPages=1,deadOpen={};function isAdmin(){return role=='admin'}
+const I={zh:{subtitle:'程序拿令牌调用，密钥不出软件',setupsub:'首次创建管理员',confirmpw:'确认密码',createadmin:'创建管理员',pwshort:'密码至少 8 位',pwmismatch:'两次密码不一致',needuser:'请填写用户名',username:'用户名',password:'密码',login:'登录',logout:'退出登录',changepw:'改密码',export:'导出备份',secrets:'密钥',search:'搜索键名 / 令牌用途 / 申请人…',key:'键名',value:'值',domains:'允许域名',inject:'注入方式',injectname:'自定义注入字段名',backupfile:'备份文件',loading:'加载中…',auditloaded:'审计日志已加载',networkfail:'网络请求失败，请检查网络后重试',requestfail:'请求失败，请重试',startupfail:'无法加载 Okey，请检查网络后刷新页面',lastused:'最近使用',never:'从未',addsecret:'添加 / 更新',addkey:'添加 Key',edit:'编辑',cancel:'取消',editvalue:'留空不改',save:'保存',tokens:'令牌',gentoken:'生成令牌',noteph:'用途：申请来做什么',audit:'审计日志',back:'返回',revoke:'吊销',rename:'改名',applicant:'申请人',purpose:'用途',expires:'到期',expNever:'永不过期',exp7:'7 天',exp30:'30 天',exp90:'90 天',expired:'已过期',calls:'调用',created:'创建',restrictions:'限制',adv:'高级限制（可选）',methodsPh:'允许方法，如 POST 或 GET,POST（留空不限）',pathsPh:'允许路径前缀，如 /api/v1/chat/completions（逗号分隔，留空不限）',archived:'已吊销/已拒绝/已过期',filterActor:'操作人',filterAction:'动作',filterBtn:'筛选',filterReset:'重置',verifyBtn:'校验日志链',verifyOk:'审计日志链完整',verifyBad:'审计日志链断裂',del:'删除',newpw:'新密码（至少8位）',oldpw:'旧密码',nosecret:'还没有密钥，点「添加 Key」。',nomatch:'没有匹配的密钥',notoken:'还没有令牌',noaudit:'暂无日志',saved:'已保存',deleted:'已删除',revoked:'已吊销',tokengot:'令牌只显示一次，请复制',pwok:'密码已修改',confirmdel:'确定删除？',active:'有效',revokedst:'已吊销',allowfetch:'允许取用（默认关）',copy:'复制',copied:'已复制',exportnote:'备份含元数据，按敏感文件保管。主密钥单独保管，恢复需两者齐全。',callcurl:'curl 调用',callpy:'Python 调用',subaccounts:'分账号',createsub:'创建分账号',nosub:'还没有分账号',subcreated:'分账号已创建',subdeleted:'分账号已删除，令牌已吊销',pendinglist:'待审批令牌',approve:'批准',reject:'拒绝',pending:'待审批',rejected:'已拒绝',approved:'已批准',fetchon:'允许取用',fetchoff:'不取用',pendingnote:'待审批，批准后才能调用',applied:'申请',exportlog:'导出日志',prevpage:'上一页',nextpage:'下一页',mktitle:'主密钥（只显示这一次）',mkwarn1:'这是解密备份用的主密钥，只显示这一次。',mkwarn2:'请单独保管，不要和备份放一起。丢了无法恢复备份，泄露等于所有密钥泄露。',mkwarn3:'恢复时把这串 64 位十六进制存为 secrets/master.key。',mksaved:'我已保存',mkold:'旧主密钥（选填，恢复备份用）',mkbad:'旧主密钥须为 64 位十六进制，或选 .key 文件',mkfile:'选 .key 文件',import:'导入备份',importwarn1:'导入会覆盖当前密钥、令牌和日志。',importwarn2:'备份里的已吊销令牌可能复活；创建者不是当前账号的令牌会被吊销。',importwarn3:'当前账号、密码和登录状态保留，备份里的账号不导入。恢复前会自动备份当前库。',importwarn4:'当前主密钥必须能解密备份，否则拒绝导入。',importgo:'导入恢复',importpick:'请选择备份文件',importok:'导入成功，正在刷新',importauditwarn:'导入成功，但审计日志写入失败，正在刷新',auditwarn:'审计日志写入失败',loadfail:'刷新失败，新令牌已显示在下方请先复制',tokoverwrite:'已有未复制的新令牌，生成新的会覆盖它，确定？',exportfail:'导出失败',logfail:'日志加载失败，请重试',refreshfail:'操作成功，但刷新失败，请手动刷新',retry:'重试',tokexpire:'登录已失效：新令牌未复制前请勿刷新页面，复制后重新登录',editToken:'编辑令牌',renew:'续期30天',daysLeft:'剩 {n} 天',okCalls:'成功',failCalls:'失败',purgeExpired:'清理失效令牌',keepExpiry:'不修改到期',deletedn:'已清理 {n} 条',filterFrom:'开始日期',filterTo:'结束日期',methodsLabel:'允许方法',pathsLabel:'允许路径',ops:'操作',showval:'显示',hideval:'隐藏',seccount:'共 {n} 个密钥',confirmTitle:'请确认',cfdelete:'确定要删除吗？此操作不可恢复。',cfrevoke:'确定要吊销这个令牌吗？吊销后立即失效。',avail:'有可用令牌',noavail:'无可用令牌',pendn:'待审 {n}',tokcount:'共 {n} 个令牌',expand:'展开',collapse:'收起',mproject:'项目',sortRecent:'最近调用',sortABC:'ABC 顺序',tokno:'令牌 #{n}'},
+en:{subtitle:'Apps call with tokens; secrets stay here',setupsub:'Create the admin account',confirmpw:'Confirm password',createadmin:'Create admin',pwshort:'Password must be at least 8 characters',pwmismatch:'Passwords do not match',needuser:'Enter a username',username:'Username',password:'Password',login:'Login',logout:'Log out',changepw:'Change password',export:'Export backup',secrets:'Secrets',search:'Search keys, token purpose or applicant…',key:'Key',value:'Value',domains:'Allowed domains',inject:'Inject via',injectname:'Custom header/query name',backupfile:'Backup file',loading:'Loading…',auditloaded:'Audit log loaded',networkfail:'Network request failed. Check your connection and try again.',requestfail:'Request failed. Please try again.',startupfail:'Could not load Okey. Check your connection, then refresh the page.',lastused:'Last used',never:'Never',addsecret:'Add / update',addkey:'Add Key',edit:'Edit',cancel:'Cancel',editvalue:'Leave blank to keep',save:'Save',tokens:'Tokens',gentoken:'Generate token',noteph:'Purpose: what it is for',audit:'Audit log',back:'Back',revoke:'Revoke',rename:'Rename',applicant:'Applicant',purpose:'Purpose',expires:'Expires',expNever:'Never expires',exp7:'7 days',exp30:'30 days',exp90:'90 days',expired:'expired',calls:'Calls',created:'Created',restrictions:'Restrictions',adv:'Restrictions (optional)',methodsPh:'Methods, e.g. POST or GET,POST (blank = any)',pathsPh:'Path prefixes, e.g. /api/v1/chat/completions (comma separated, blank = any)',archived:'Revoked/Rejected/Expired',filterActor:'Actor',filterAction:'Action',filterBtn:'Filter',filterReset:'Reset',verifyBtn:'Verify chain',verifyOk:'Audit chain intact',verifyBad:'Audit chain broken',del:'Delete',newpw:'New password (8+)',oldpw:'Old password',nosecret:'No secrets yet. Click Add Key.',nomatch:'No matching secrets',notoken:'No tokens yet',noaudit:'No log entries',saved:'Saved',deleted:'Deleted',revoked:'Revoked',tokengot:'Shown once — copy it now',pwok:'Password changed',confirmdel:'Delete for sure?',active:'active',revokedst:'revoked',allowfetch:'Allow fetch (off by default)',copy:'Copy',copied:'Copied',exportnote:'Backup contains metadata; treat as sensitive. Keep the master key separately; restore needs both.',callcurl:'curl',callpy:'Python',subaccounts:'Sub-accounts',createsub:'Create sub-account',nosub:'No sub-accounts yet',subcreated:'Sub-account created',subdeleted:'Sub-account deleted, tokens revoked',pendinglist:'Pending tokens',approve:'Approve',reject:'Reject',pending:'pending',rejected:'rejected',approved:'Approved',fetchon:'fetch on',fetchoff:'fetch off',pendingnote:'Pending approval — usable after admin approves',applied:'applied',exportlog:'Export log',prevpage:'Previous',nextpage:'Next',mktitle:'Master key (shown only once)',mkwarn1:'This master key decrypts your backups. It is shown only once.',mkwarn2:'Store it separately from the backup. Losing it makes backups unrecoverable; leaking it exposes every secret.',mkwarn3:'To restore, save this 64-char hex string as secrets/master.key.',mksaved:'I saved it',mkold:'Old master key (optional, for restore)',mkbad:'Old master key must be 64 hex chars, or pick a .key file',mkfile:'Pick .key file',import:'Import backup',importwarn1:'Importing overwrites current secrets, tokens and log.',importwarn2:'Revoked tokens in the backup may come back; tokens whose creator is not a current account are revoked.',importwarn3:'Current accounts, passwords and login session are kept. Backup accounts are not imported, and the current database is auto-backed-up first.',importwarn4:'The current master key must decrypt the backup or the import is refused.',importgo:'Import & restore',importpick:'Choose a backup file',importok:'Imported, refreshing',importauditwarn:'Imported, but audit log write failed; refreshing',auditwarn:'Audit log write failed',loadfail:'Refresh failed — the new token is shown below, copy it first',tokoverwrite:'An uncopied new token is shown; generating another replaces it. Continue?',exportfail:'Export failed',logfail:'Could not load the log. Please retry.',refreshfail:'Done, but refresh failed. Please refresh manually.',retry:'Retry',tokexpire:'Session expired: copy the new token before refreshing, then log in again',editToken:'Edit token',renew:'Renew 30d',daysLeft:'{n}d left',okCalls:'OK',failCalls:'Failed',purgeExpired:'Purge stale tokens',keepExpiry:'Keep expiry',deletedn:'Removed {n}',filterFrom:'From date',filterTo:'To date',methodsLabel:'Allowed methods',pathsLabel:'Allowed paths',ops:'Actions',showval:'Show',hideval:'Hide',seccount:'{n} secret(s)',confirmTitle:'Please confirm',cfdelete:'Delete this? This cannot be undone.',cfrevoke:'Revoke this token? It stops working immediately.',avail:'Usable token(s)',noavail:'No usable token',pendn:'{n} pending',tokcount:'{n} token(s)',expand:'Expand',collapse:'Collapse',mproject:'Project',sortRecent:'Recently called',sortABC:'A-Z by name',tokno:'Token #{n}'}};
 const ERROR_ZH={
-  'allow_fetch must be boolean':'取用开关设置无效','audit unavailable':'审计日志暂不可用','backup file required':'请选择备份文件','backup file is corrupt':'备份文件已损坏','backup has no admin account':'备份中没有管理员账号','backup signature invalid':'备份签名无效','unsigned backup refused; re-export with the current version':'拒绝无签名备份，请用当前版本重新导出','invalid backup file':'备份文件无效','master key cannot decrypt this backup':'当前主密钥无法解密此备份','invalid allowed_domains':'允许域名格式无效','wildcard too broad':'通配域名范围过宽','invalid inject_name':'注入字段名无效','inject_name not allowed':'注入字段名不允许','body too large':'请求内容超过大小限制','cannot create pre-import snapshot':'无法创建导入前快照','cannot store master key':'无法保存主密钥','creator no longer exists':'令牌创建者已不存在','dns failed':'域名解析失败','domain not allowed':'域名不在允许列表中','fetch disabled for sub-account tokens':'分账号令牌禁止明文取用','fetch disabled for this project':'此项目未启用明文取用','fetch disabled for this secret':'此密钥未启用明文取用','forbidden':'无权限执行此操作','https url required':'仅允许 HTTPS 地址','import failed, current data restored':'导入失败，已恢复原数据','import in progress':'备份导入进行中','invalid body':'请求数据格式无效','invalid credentials':'用户名或密码错误','invalid headers':'请求头无效','invalid inject_name configured for this secret':'此密钥的注入字段配置无效','invalid inject_type':'注入方式无效','invalid key name':'密钥名无效','invalid master key':'主密钥格式无效','invalid method':'请求方法不允许','invalid page':'页码无效','invalid password':'密码格式无效','invalid request':'请求无效','invalid secret':'密钥无效','invalid token':'令牌无效','invalid url':'URL 无效','invalid username':'用户名无效','invalid username or password':'用户名或密码无效','key and value required':'请填写密钥名和值','maintenance in progress':'系统维护中，请稍后重试','master key does not decrypt existing secrets':'主密钥无法解密现有密钥','master key file and pasted key differ':'文件与输入的主密钥不一致','not found':'内容不存在','not pending':'该令牌不在待审批状态','other requests still in progress, try again':'仍有请求进行中，请稍后重试','password too long':'密码过长','password too short':'密码至少 8 位','passwords do not match':'两次密码不一致','port not allowed':'端口不允许','private target denied':'不允许访问私有网络目标','secret not allowed for this token':'此令牌未获准访问该密钥','secret not found':'密钥不存在','secret value too long':'密钥值过长（上限 16KB）','setup already completed':'已完成初始化设置','too many attempts':'操作过于频繁，请稍后重试','too many concurrent proxy requests':'代理请求过多，请稍后重试','too many concurrent requests for this token':'此令牌请求过多，请稍后重试','too many token requests':'令牌创建过于频繁，请稍后重试','unauthorized':'登录已失效，请重新登录','upstream error':'上游服务请求失败','upstream response timeout':'上游响应超时','username already exists':'用户名已存在','wrong old password':'旧密码错误'
+  'allow_fetch must be boolean':'取用开关设置无效','audit unavailable':'审计日志暂不可用','fetch disabled for restricted token':'受限令牌禁止明文取用','token expired':'令牌已过期','method not allowed for this token':'该令牌不允许这个请求方法','path not allowed for this token':'该令牌不允许这个请求路径','token must be revoked first':'只能彻底删除已吊销、已拒绝或已过期的令牌','backup file required':'请选择备份文件','backup file is corrupt':'备份文件已损坏','backup has no admin account':'备份中没有管理员账号','backup signature invalid':'备份签名无效','unsigned backup refused; re-export with the current version':'拒绝无签名备份，请用当前版本重新导出','invalid backup file':'备份文件无效','master key cannot decrypt this backup':'当前主密钥无法解密此备份','invalid allowed_domains':'允许域名格式无效','wildcard too broad':'通配域名范围过宽','invalid inject_name':'注入字段名无效','inject_name not allowed':'注入字段名不允许','body too large':'请求内容超过大小限制','cannot create pre-import snapshot':'无法创建导入前快照','cannot store master key':'无法保存主密钥','creator no longer exists':'令牌创建者已不存在','dns failed':'域名解析失败','domain not allowed':'域名不在允许列表中','fetch disabled for sub-account tokens':'分账号令牌禁止明文取用','fetch disabled for this project':'此项目未启用明文取用','fetch disabled for this secret':'此密钥未启用明文取用','forbidden':'无权限执行此操作','https url required':'仅允许 HTTPS 地址','import failed, current data restored':'导入失败，已恢复原数据','import in progress':'备份导入进行中','invalid body':'请求数据格式无效','invalid credentials':'用户名或密码错误','invalid headers':'请求头无效','invalid inject_name configured for this secret':'此密钥的注入字段配置无效','invalid inject_type':'注入方式无效','invalid key name':'密钥名无效','invalid master key':'主密钥格式无效','invalid method':'请求方法不允许','invalid page':'页码无效','invalid password':'密码格式无效','invalid request':'请求无效','invalid secret':'密钥无效','invalid token':'令牌无效','invalid url':'URL 无效','invalid username':'用户名无效','invalid username or password':'用户名或密码无效','key and value required':'请填写密钥名和值','maintenance in progress':'系统维护中，请稍后重试','master key does not decrypt existing secrets':'主密钥无法解密现有密钥','master key file and pasted key differ':'文件与输入的主密钥不一致','not found':'内容不存在','not pending':'该令牌不在待审批状态','other requests still in progress, try again':'仍有请求进行中，请稍后重试','password too long':'密码过长','password too short':'密码至少 8 位','passwords do not match':'两次密码不一致','port not allowed':'端口不允许','private target denied':'不允许访问私有网络目标','secret not allowed for this token':'此令牌未获准访问该密钥','secret not found':'密钥不存在','secret value too long':'密钥值过长（上限 16KB）','setup already completed':'已完成初始化设置','too many attempts':'操作过于频繁，请稍后重试','too many concurrent proxy requests':'代理请求过多，请稍后重试','too many concurrent requests for this token':'此令牌请求过多，请稍后重试','too many token requests':'令牌创建过于频繁，请稍后重试','unauthorized':'登录已失效，请重新登录','upstream error':'上游服务请求失败','upstream response timeout':'上游响应超时','username already exists':'用户名已存在','wrong old password':'旧密码错误'
 };
 function errorText(e){const s=String(e??'');if(lang==='zh'&&ERROR_ZH[s])return ERROR_ZH[s];if(/failed to fetch|network|connection/i.test(s))return I[lang].networkfail;if(/^\d{3}$/.test(s))return I[lang].requestfail+' (HTTP '+s+')';if(lang==='zh')return I[lang].requestfail;return s||I[lang].requestfail}
 const AUDIT_ACTIONS={
-zh:{admin_create:'创建管理员',audit_export:'导出审计日志',backup_export:'导出备份',backup_import:'导入备份',backup_import_start:'开始导入备份',fetch:'取用密钥',fetch_denied:'密钥取用被拒绝',login:'登录成功',login_failed:'登录失败',master_key_imported:'导入主密钥',master_key_shown:'显示主密钥',password_change:'修改密码',password_change_failed:'密码修改失败',proxy:'代理请求',proxy_denied:'代理请求被拒绝',secret_delete:'删除密钥',secret_update:'更新密钥',secret_upsert:'添加或更新密钥',subaccount_create:'创建分账号',subaccount_delete:'删除分账号',token_approve:'批准令牌',token_create:'创建令牌',token_reject:'拒绝令牌',token_revoke:'吊销令牌'},
-en:{admin_create:'Admin account created',audit_export:'Audit log exported',backup_export:'Backup exported',backup_import:'Backup imported',backup_import_start:'Backup import started',fetch:'Secret fetched',fetch_denied:'Secret fetch denied',login:'Logged in',login_failed:'Login failed',master_key_imported:'Master key imported',master_key_shown:'Master key displayed',password_change:'Password changed',password_change_failed:'Password change failed',proxy:'Proxy request',proxy_denied:'Proxy request denied',secret_delete:'Secret deleted',secret_update:'Secret updated',secret_upsert:'Secret added or updated',subaccount_create:'Sub-account created',subaccount_delete:'Sub-account deleted',token_approve:'Token approved',token_create:'Token created',token_reject:'Token rejected',token_revoke:'Token revoked'}
+zh:{admin_create:'创建管理员',audit_export:'导出审计日志',backup_export:'导出备份',backup_import:'导入备份',backup_import_start:'开始导入备份',fetch:'取用密钥',fetch_denied:'密钥取用被拒绝',login:'登录成功',login_failed:'登录失败',master_key_imported:'导入主密钥',master_key_shown:'显示主密钥',password_change:'修改密码',password_change_failed:'密码修改失败',proxy:'代理请求',proxy_denied:'代理请求被拒绝',secret_delete:'删除密钥',secret_update:'更新密钥',secret_upsert:'添加或更新密钥',subaccount_create:'创建分账号',subaccount_delete:'删除分账号',token_approve:'批准令牌',token_create:'创建令牌',token_rename:'改令牌名',token_update:'编辑令牌',token_delete:'删除令牌',token_delete_bulk:'批量清理令牌',token_reject:'拒绝令牌',token_revoke:'吊销令牌'},
+en:{admin_create:'Admin account created',audit_export:'Audit log exported',backup_export:'Backup exported',backup_import:'Backup imported',backup_import_start:'Backup import started',fetch:'Secret fetched',fetch_denied:'Secret fetch denied',login:'Logged in',login_failed:'Login failed',master_key_imported:'Master key imported',master_key_shown:'Master key displayed',password_change:'Password changed',password_change_failed:'Password change failed',proxy:'Proxy request',proxy_denied:'Proxy request denied',secret_delete:'Secret deleted',secret_update:'Secret updated',secret_upsert:'Secret added or updated',subaccount_create:'Sub-account created',subaccount_delete:'Sub-account deleted',token_approve:'Token approved',token_create:'Token created',token_rename:'Token renamed',token_update:'Token updated',token_delete:'Token deleted',token_delete_bulk:'Stale tokens purged',token_reject:'Token rejected',token_revoke:'Token revoked'}
 };
 function auditAction(action){return (AUDIT_ACTIONS[lang]||AUDIT_ACTIONS.en)[action]||action}
 function applyLang(){document.documentElement.lang=lang=='zh'?'zh':'en';
  document.querySelectorAll('[data-i]').forEach(e=>e.textContent=I[lang][e.dataset.i]);
+ document.querySelectorAll('[data-ph]').forEach(e=>{e.placeholder=I[lang][e.dataset.ph]||'';e.title=I[lang][e.dataset.ph]||''});
  document.getElementById('search').placeholder=I[lang].search;
+ let _eb0=document.getElementById('svaleye');if(_eb0){_eb0.textContent=I[lang].showval;_eb0.setAttribute('aria-label',I[lang].showval)}let _sv0=document.getElementById('sval');if(_sv0)_sv0.type='password';
  document.getElementById('logbtn').title=I[lang].audit;
  document.getElementById('usersbtn').title=I[lang].subaccounts;
  document.getElementById('exportbtn').title=I[lang].export;
  document.getElementById('importbtn').title=I[lang].import;
  document.getElementById('pwbtn').title=I[lang].changepw;
- document.getElementById('logoutbtn').title=I[lang].logout;
- for(const [id,key] of [['logbtn','audit'],['usersbtn','subaccounts'],['exportbtn','export'],['importbtn','import'],['pwbtn','changepw'],['logoutbtn','logout']]){let b=document.getElementById(id);b.setAttribute('aria-label',I[lang][key])}
+ for(const [id,key] of [['logbtn','audit'],['usersbtn','subaccounts'],['exportbtn','export'],['importbtn','import'],['pwbtn','changepw']]){let b=document.getElementById(id);b.setAttribute('aria-label',I[lang][key])}
+ for(const [id,key] of [['af_actor','filterActor'],['af_action','filterAction'],['af_from','filterFrom'],['af_to','filterTo']]){let e=document.getElementById(id);if(e)e.setAttribute('aria-label',I[lang][key])}
  applyAuth();renderSecrets()}
 function applyAuth(){document.getElementById('setupform').style.display=authKnown&&needsSetup?'block':'none';
  document.getElementById('loginform').style.display=authKnown&&!needsSetup?'block':'none';
@@ -2195,7 +2663,7 @@ function toast(msg){let t=document.getElementById('toast');t.textContent=msg;
  t.classList.add('show');clearTimeout(toastTimer);
  toastTimer=setTimeout(()=>{t.classList.remove('show');
   try{if(t.hidePopover&&t.matches(':popover-open'))t.hidePopover()}catch(e){}},3200)}
-function csrf(){return document.cookie.split('; ').find(x=>x.startsWith('csrf='))?.split('=')[1]||''}
+function csrf(){return document.cookie.split('; ').find(x=>x.startsWith('okey_csrf='))?.split('=')[1]||''}
 function hasUncopiedTok(){return Object.values(newTok).some(t=>t.token&&!t.copied)}
 window.addEventListener('beforeunload',e=>{if(hasUncopiedTok()){e.preventDefault();e.returnValue=''}});
 async function api(m,path,body){let r=await fetch(path,{method:m,headers:{'Content-Type':'application/json','X-CSRF-Token':csrf()},body:body?JSON.stringify(body):undefined});
@@ -2248,62 +2716,103 @@ async function show(){let m=await api('GET','/api/me');needsSetup=!!m.needs_setu
  await load();
  document.getElementById('login').style.display='none';document.getElementById('app').style.display='block';
  document.getElementById('addbtn').style.display=isAdmin()?'':'none';
+ document.getElementById('purgeexp').style.display=isAdmin()?'':'none';
  document.getElementById('exportbtn').style.display=isAdmin()?'':'none';
  document.getElementById('importbtn').style.display=isAdmin()?'':'none';
  document.getElementById('logbtn').style.display=isAdmin()?'':'none';
  document.getElementById('usersbtn').style.display=isAdmin()?'':'none';
  startPoll()}
 async function load(){secrets=await api('GET','/api/secrets');
- for(let sid in newTok){let x=secrets.find(v=>v.id==sid);let t=x&&x.tokens.find(v=>v.id==newTok[sid].token_id);if(t)newTok[sid].status=t.revoked?'revoked':t.status}
+ for(let sid in newTok){let x=secrets.find(v=>v.id==sid);let t=x&&x.tokens.find(v=>v.id==newTok[sid].token_id);if(t){newTok[sid].status=tokStatus(t);newTok[sid].methods=t.allowed_methods||'';newTok[sid].paths=t.allowed_paths||''}else delete newTok[sid]}
  renderSecrets()}
 async function refreshAfterSuccess(...loaders){let results=await Promise.allSettled(loaders.map(fn=>fn()));if(results.some(r=>r.status==='rejected'))toast(I[lang].refreshfail)}
 let pollTimer=null;
 function startPoll(){if(pollTimer)return;pollTimer=setInterval(async()=>{
  if(document.hidden||document.querySelector('dialog[open]'))return;
  let ae=document.activeElement;if(ae&&/INPUT|TEXTAREA|SELECT/.test(ae.tagName))return;
- let pend=isAdmin()||secrets.some(x=>x.tokens.some(t=>t.status=='pending'&&!t.revoked))||Object.values(newTok).some(t=>t.status=='pending');
+ let pend=isAdmin()||secrets.some(x=>x.tokens.some(t=>tokStatus(t)=='pending'))||Object.values(newTok).some(t=>t.status=='pending');
  if(pend)try{await load()}catch(e){}},30000)}
 async function showLog(){document.getElementById('mainview').style.display='none';document.getElementById('logview').style.display='block';await loadAudit(1)}
 async function loadAudit(page){aprev.disabled=true;anext.disabled=true;document.getElementById('auditstatus').textContent=I[lang].loading;alist.setAttribute('aria-busy','true');alist.innerHTML=`<div class="empty">${I[lang].loading}</div>`;
- try{let a=await api('GET','/api/audit?page='+Math.max(1,page)+'&per_page=50');
+ try{let _q='?page='+Math.max(1,page)+'&per_page=50';
+ let _fa=(document.getElementById('af_actor').value||'').trim(),_fc=(document.getElementById('af_action').value||'').trim();
+ if(_fa)_q+='&actor='+encodeURIComponent(_fa);if(_fc)_q+='&action='+encodeURIComponent(_fc);
+ let _ff=document.getElementById('af_from').value,_ft=document.getElementById('af_to').value;
+ if(_ff){let t=new Date(_ff+'T00:00:00').getTime();if(!isNaN(t))_q+='&from='+Math.floor(t/1000)}
+ if(_ft){let t=new Date(_ft+'T23:59:59').getTime();if(!isNaN(t))_q+='&to='+Math.floor(t/1000)}
+ let a=await api('GET','/api/audit'+_q);
  auditPage=a.page;auditPages=a.pages;
- alist.innerHTML=a.items.length?a.items.map(x=>`<div>${new Date(x.ts*1000).toLocaleString()} · ${esc(x.actor)} · ${esc(auditAction(x.action))} ${esc(x.detail)}</div>`).join(''):`<div class="empty">${I[lang].noaudit}</div>`;
+ alist.innerHTML=a.items.length?a.items.map(x=>`<div class="logitem"><span class="logtime">${new Date(x.ts*1000).toLocaleString()}</span><span class="logactor">${esc(x.actor)}</span><span class="logbody"><b>${esc(auditAction(x.action))}</b>${esc(x.detail)}</span></div>`).join(''):`<div class="empty">${I[lang].noaudit}</div>`;
  apageinfo.textContent=a.page+' / '+a.pages+' · '+a.total;
  aprev.disabled=a.page<=1;anext.disabled=a.page>=a.pages;document.getElementById('auditstatus').textContent=I[lang].auditloaded}
  catch(e){alist.innerHTML=`<div class="logerror">${esc(I[lang].logfail)}<br><small>${esc(errorText(e))}</small></div>`;
  apageinfo.textContent='';aprev.disabled=true;anext.disabled=false;toast(I[lang].logfail)}finally{alist.setAttribute('aria-busy','false')}}
 async function exportAudit(){try{await downloadFile('/api/audit/export','okey-audit.csv')}catch(e){toast(I[lang].exportfail+': '+errorText(e))}}
+function resetAuditFilter(){document.getElementById('af_actor').value='';document.getElementById('af_action').value='';document.getElementById('af_from').value='';document.getElementById('af_to').value='';loadAudit(1)}
+async function verifyAudit(){try{let r=await api('GET','/api/audit/verify');toast(r.ok?I[lang].verifyOk+' ('+r.total+')':I[lang].verifyBad+' #'+r.broken_at)}catch(e){toast(errorText(e))}}
 function showMain(){document.getElementById('logview').style.display='none';document.getElementById('mainview').style.display='block'}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function fmtUsed(ts){return ts?new Date(ts*1000).toLocaleString():I[lang].never}
+function secStatus(x){let act=(x.tokens||[]).filter(t=>tokStatus(t)=='active').length;let pend=isAdmin()?(x.tokens||[]).filter(t=>tokStatus(t)=='pending').length:0;return {act:act,pend:pend,on:act>0}}
+function tokNoOf(x){let ts=(x.tokens||[]).slice().sort((a,b)=>b.id-a.id);let t=ts.find(t=>tokStatus(t)=='active')||ts[0];return t?'#'+t.id:null}
+function fpOf(x){let n=tokNoOf(x);return n?I[lang].tokno.replace('{n}',n.slice(1)):I[lang].notoken}
+let sortMode='recent';
+function sortList(a){return a.slice().sort((x,y)=>{let nx=x.key_name.toLowerCase(),ny=y.key_name.toLowerCase();if(sortMode=='abc')return nx.localeCompare(ny);let ux=x.last_used||0,uy=y.last_used||0;if(ux||uy)return (uy-ux)||nx.localeCompare(ny);return ((y.updated||0)-(x.updated||0))||((y.created||0)-(x.created||0))||nx.localeCompare(ny)})}
+function toggleSort(){sortMode=sortMode=='recent'?'abc':'recent';let _sb=document.getElementById('sortbtn');if(_sb)_sb.textContent=sortMode=='recent'?I[lang].sortRecent:I[lang].sortABC;let _th=document.getElementById('sortth');if(_th)_th.setAttribute('aria-sort',sortMode=='recent'?'descending':'none');renderSecrets()}
 function renderPending(){let card=document.getElementById('pendingcard');if(!card)return;
- let pend=isAdmin()?secrets.flatMap(x=>x.tokens.filter(t=>t.status=='pending'&&!t.revoked).map(t=>({...t,key_name:x.key_name,allowed_domains:x.allowed_domains,inject_type:x.inject_type,allow_fetch:x.allow_fetch}))):[];
+ let pend=isAdmin()?secrets.flatMap(x=>x.tokens.filter(t=>tokStatus(t)=='pending').map(t=>({...t,key_name:x.key_name,allowed_domains:x.allowed_domains,inject_type:x.inject_type,allow_fetch:x.allow_fetch}))):[];
  card.style.display=pend.length?'block':'none';
- document.getElementById('plist').innerHTML=pend.map(t=>`<div class="item"><span>#${t.id} ${esc(t.key_name)} · ${esc(t.created_by)} ${esc(t.name)}<br><small>${esc(t.allowed_domains)} · ${esc(t.inject_type)} · ${t.allow_fetch?I[lang].fetchon:I[lang].fetchoff} · ${I[lang].applied} ${new Date(t.created*1000).toLocaleString()}</small></span><span class="ops"><button onclick="approveTok(${t.id},this)">${I[lang].approve}</button> <button class="danger bordered" onclick="rejectTok(${t.id},this)">${I[lang].reject}</button></span></div>`).join('')}
+ document.getElementById('pendcount').textContent=pend.length||'';
+ let _pb=document.getElementById('pendbadge');if(_pb){_pb.style.display=pend.length?'block':'none';_pb.textContent=pend.length}let _lb=document.getElementById('logbtn');if(_lb)_lb.setAttribute('aria-label',I[lang].audit+(pend.length?' ('+pend.length+')':''));
+ document.getElementById('plist').innerHTML=pend.map(t=>`<div class="item"><span><b>#${t.id} ${esc(t.key_name)}</b> · ${tokBadge(t)}${expWarn(t)}<br><small>${I[lang].applicant}: ${esc(t.created_by||'-')} · ${I[lang].purpose}: ${esc(purposeOf(t)||'-')}</small><br><small>${esc(t.allowed_domains)} · ${esc(t.inject_type)} · ${t.allow_fetch?I[lang].fetchon:I[lang].fetchoff} · ${I[lang].applied} ${new Date(t.created*1000).toLocaleString()}${t.expires_at?' · '+I[lang].expires+' '+new Date(t.expires_at*1000).toLocaleString():''}${t.allowed_methods?' · '+I[lang].restrictions+' '+esc(t.allowed_methods):''}${t.allowed_paths?' · '+I[lang].restrictions+' '+esc(t.allowed_paths):''}</small></span><span class="ops"><button onclick="approveTok(${t.id},this)">${I[lang].approve}</button> <button class="danger bordered" onclick="rejectTok(${t.id},this)">${I[lang].reject}</button></span></div>`).join('')}
+function tokHit(x,q){return q&&(x.tokens||[]).some(t=>(purposeOf(t)||'').toLowerCase().includes(q)||(t.created_by||'').toLowerCase().includes(q))}
 function renderSecrets(){renderPending();let q=(document.getElementById('search').value||'').toLowerCase();
- let list=secrets.filter(x=>x.key_name.toLowerCase().includes(q));
- slist.innerHTML=list.map(x=>`<tr><td class="mono" data-label="${I[lang].key}">${esc(x.key_name)}</td><td class="mono" data-label="${I[lang].value}">${x.last4?'••••'+esc(x.last4):'••••'}</td><td data-label="${I[lang].domains}">${esc(x.allowed_domains)}</td><td data-label="${I[lang].inject}">${esc(x.inject_type)}</td><td data-label="${I[lang].lastused}">${fmtUsed(x.last_used)}</td>
+ let list=sortList(secrets.filter(x=>!q||x.key_name.toLowerCase().includes(q)||tokHit(x,q)));
+ slist.innerHTML=list.map(x=>`<tr><td class="mono" data-label="${I[lang].key}">${esc(x.key_name)}<br><span class="pill">${x.allow_fetch?I[lang].fetchon:I[lang].fetchoff}</span></td><td class="mono" data-label="${I[lang].value}">${'#'+String(x.id).padStart(4,'0')}</td><td data-label="${I[lang].domains}">${esc(x.allowed_domains)}</td><td data-label="${I[lang].inject}">${esc(x.inject_type)}</td><td data-label="${I[lang].lastused}">${fmtUsed(x.last_used)}</td>
  <td><span class="ops">${isAdmin()?`<button class="ghost" onclick="openEdit(${x.id})">${I[lang].edit}</button>`:''}
- <button class="secondary" onclick="toggleTok(${x.id})">${I[lang].tokens}${x.tokens.filter(t=>!t.revoked&&t.status=='active').length?' ('+x.tokens.filter(t=>!t.revoked&&t.status=='active').length+')':''}</button>
- ${isAdmin()?`<button class="danger" data-name="${esc(x.key_name)}" onclick="delSecret(${x.id},this.dataset.name,this)">${I[lang].del}</button>`:''}</span></td></tr>`+
- (openTok==x.id?tokRow(x):'')).join('');
+ <button type="button" class="secondary tokbtn" data-sid="${x.id}" aria-expanded="${openTok==x.id}" aria-controls="tokrow-${x.id}" onclick="toggleTok(${x.id})">${I[lang].tokens}${x.tokens.filter(t=>tokStatus(t)=='active').length?' ('+x.tokens.filter(t=>tokStatus(t)=='active').length+')':''}</button>
+ ${isAdmin()?`<button class="danger" data-name="${esc(x.key_name)}" onclick="delSecret(${x.id},this.dataset.name,this)">${I[lang].del}</button>`:''}</span></td></tr>`+mobStrip(x)+(openTok==x.id||tokHit(x,q)?tokRow(x):'')).join('');
+ let _sc=document.getElementById('scount');if(_sc)_sc.textContent=I[lang].seccount.replace('{n}',list.length);let _sb=document.getElementById('sortbtn');if(_sb)_sb.textContent=sortMode=='recent'?I[lang].sortRecent:I[lang].sortABC;
  let em=document.getElementById('sempty');
  if(!secrets.length){em.innerHTML=I[lang].nosecret;em.style.display='block'}
  else if(!list.length){em.textContent=I[lang].nomatch;em.style.display='block'}
- else em.style.display='none'}
-function tokRow(x){let vis=x.tokens.filter(t=>!t.revoked&&t.status!='rejected');let toks=vis.length?vis.map(t=>`<div class="item"><span>#${t.id} ${esc(t.name)}${isAdmin()&&t.created_by?' · '+esc(t.created_by):''} <span class="${t.status=='active'&&!t.revoked?'st-ok':'st-no'}">${t.status=='pending'?I[lang].pending:t.status=='rejected'?I[lang].rejected:t.revoked?I[lang].revokedst:I[lang].active}</span></span>${t.revoked||t.status=='rejected'?'':`<button class="danger" onclick="revoke(${t.id},this)">${I[lang].revoke}</button>`}</div>`).join(''):`<div class="empty">${I[lang].notoken}</div>`;
- return `<tr class="tokrow"><td colspan="6">${toks}
- <div class="row"><label class="sr-only" for="note-${x.id}">${I[lang].noteph}</label><input id="note-${x.id}" placeholder="${I[lang].noteph}"><button onclick="addToken(${x.id},this)">${I[lang].gentoken}</button></div>
+ else em.style.display='none'
+ if(window.__restoreFocusSid!=null){let _sid=window.__restoreFocusSid;window.__restoreFocusSid=null;let _c=document.querySelectorAll('.mobmain[data-sid="'+_sid+'"],.tokbtn[data-sid="'+_sid+'"]');let _t=[..._c].find(e=>e.getClientRects().length)||_c[0];if(_t)_t.focus({preventScroll:true})}}
+function tokStatus(t){if(t.revoked)return 'revoked';if(t.status=='rejected')return 'rejected';if(t.expires_at&&t.expires_at*1000<=Date.now())return 'expired';if(t.status=='pending')return 'pending';return 'active'}
+function purposeOf(t){let n=t.name||'';if(t.created_by&&n.startsWith(t.created_by+': '))return n.slice(t.created_by.length+2);return n}
+function tokMeta(t){let bits=[];bits.push(`${I[lang].applicant}: ${esc(t.created_by||'-')}`);if(t.created)bits.push(`${I[lang].created}: ${new Date(t.created*1000).toLocaleString()}`);if(t.expires_at)bits.push(`${I[lang].expires}: ${new Date(t.expires_at*1000).toLocaleString()}`);if(t.last_used)bits.push(`${I[lang].lastused}: ${new Date(t.last_used*1000).toLocaleString()}${t.last_ip?' ('+esc(t.last_ip)+')':''}`);if(t.calls)bits.push(`${I[lang].calls}: ${t.calls} (${I[lang].okCalls} ${t.ok_calls||0} / ${I[lang].failCalls} ${t.fail_calls||0})`);let _rs=[t.allowed_methods,t.allowed_paths].filter(Boolean);if(_rs.length)bits.push(`${I[lang].restrictions}: ${esc(_rs.join(' | '))}`);return bits.join(' · ')}
+function daysLeft(t){if(!t.expires_at)return null;return Math.ceil((t.expires_at*1000-Date.now())/86400000)}
+function expWarn(t){let d=daysLeft(t);if(d===null||tokStatus(t)!='active'||d>7)return '';let txt=d<=0?I[lang].expired:I[lang].daysLeft.replace('{n}',d);return ` <span class="st-warn">${txt}</span>`}
+function tokBadge(t){let s=tokStatus(t);let cls=s=='active'?'st-ok':'st-no';let txt=s=='pending'?I[lang].pending:s=='rejected'?I[lang].rejected:s=='revoked'?I[lang].revokedst:s=='expired'?I[lang].expired:I[lang].active;return `<span class="${cls}">${txt}</span>`}
+function tokItem(t,archived){let ops;if(archived)ops=`<span class="ops"><button class="danger" onclick="purgeTok(${t.id},this)">${I[lang].del}</button></span>`;else if(isAdmin())ops=`<span class="ops"><button class="ghost" onclick="openEditTok(${t.id})">${I[lang].edit}</button><button class="ghost" onclick="renewTok(${t.id},this)">${I[lang].renew}</button><button class="danger" onclick="revoke(${t.id},this)">${I[lang].revoke}</button></span>`;else ops=`<span class="ops"><button class="ghost" onclick="renameTok(${t.id},this)">${I[lang].rename}</button><button class="danger" onclick="revoke(${t.id},this)">${I[lang].revoke}</button></span>`;return `<div class="item"><span><b>#${t.id} ${esc(purposeOf(t)||'-')}</b> · ${tokBadge(t)}${expWarn(t)}<br><small>${tokMeta(t)}</small></span>${ops}</div>`}
+function toggleDead(id){deadOpen[id]=!deadOpen[id];renderSecrets()}
+function mobStrip(x){let st=secStatus(x);let open=openTok==x.id;let last=x.last_used?I[lang].lastused+': '+fmtUsed(x.last_used):'';
+return `<tr class="mobstrip" data-sid="${x.id}"><td><button type="button" class="mobmain" data-sid="${x.id}" aria-expanded="${open}" aria-controls="tokrow-${x.id}" aria-label="${esc(x.key_name)} · ${open?I[lang].collapse:I[lang].expand}"><span class="mobname">${esc(x.key_name)}</span><span class="mobmeta"><span class="dot ${st.on?'on':'off'}" aria-hidden="true"></span>${st.on?I[lang].avail+' ('+st.act+')':I[lang].noavail}${st.pend?' · '+I[lang].pendn.replace('{n}',st.pend):''}${last?' · '+esc(last):''}</span><span class="mobfp">${esc(fpOf(x))}</span></button><button type="button" class="mobgen" aria-label="${I[lang].gentoken} · ${esc(x.key_name)}" onclick="openGenTok(${x.id},this)">${I[lang].gentoken}</button></td></tr>`}
+function tokRow(x){let live=x.tokens.filter(t=>['active','pending'].includes(tokStatus(t))),dead=x.tokens.filter(t=>['revoked','rejected','expired'].includes(tokStatus(t)));
+ let toks=live.length?live.map(t=>tokItem(t,false)).join(''):`<div class="empty">${I[lang].notoken}</div>`;
+ if(dead.length)toks+=`<div class="item"><button class="ghost" onclick="toggleDead(${x.id})">${deadOpen[x.id]?'▾':'▸'} ${I[lang].archived} (${dead.length})</button></div>`+(deadOpen[x.id]?dead.map(t=>tokItem(t,true)).join(''):'');
+ let _st=secStatus(x);
+ return `<tr class="tokrow" id="tokrow-${x.id}"><td colspan="6">
+ <div class="row toktop"><label class="sr-only" for="note-${x.id}">${I[lang].noteph}</label><input id="note-${x.id}" placeholder="${I[lang].noteph}">
+ <button onclick="openGenTok(${x.id},this)">${I[lang].gentoken}</button></div>
+ <div class="tokdetail">${esc(x.key_name)} · ${I[lang].mproject}: ${esc(x.project_name||'-')} · ${esc(x.allowed_domains||'-')} · ${I[lang].tokcount.replace('{n}',(x.tokens||[]).length)}${_st.pend?' · '+I[lang].pendn.replace('{n}',_st.pend):''}</div>
+ ${toks}
  ${isAdmin()?`<label class="toggle"><input type="checkbox" ${x.allow_fetch?'checked':''} onchange="toggleFetch(${x.id},this)"> <span>${I[lang].allowfetch}</span></label>`:''}
- ${newTok[x.id]&&newTok[x.id].status!='revoked'&&newTok[x.id].status!='rejected'?(newTok[x.id].status=='pending'?`<div class="empty">${I[lang].pendingnote}</div>`:'')+exampleHtml(x,newTok[x.id].token):''}</td></tr>`}
-function exampleHtml(x,tok){let dom=(x.allowed_domains.split(',')[0]||'api.example.com').trim().replace(/^\*\./,'api.');
+ ${newTok[x.id]&&newTok[x.id].status!='revoked'&&newTok[x.id].status!='rejected'&&newTok[x.id].status!='expired'&&newTok[x.id].status=='pending'?`<div class="empty">${I[lang].pendingnote}</div>`:''}
+ <div class="tokfoot">${isAdmin()?`<button class="ghost" onclick="openEdit(${x.id})">${I[lang].edit}</button><button class="danger" data-name="${esc(x.key_name)}" onclick="delSecret(${x.id},this.dataset.name,this)">${I[lang].del}</button>`:''}</div></td></tr>`}
+function exampleHtml(x,tok,methods,paths){let ms=(methods||'').split(',').map(s=>s.trim()).filter(Boolean);let method=ms.includes('POST')?'POST':(ms[0]||'GET');let pp=(paths||'').split(',').map(s=>s.trim()).filter(Boolean);let path=pp.length?pp[0]:'/v1/...';let hasBody=['POST','PUT','PATCH'].includes(method);let cbody=hasBody?',"body":{"a":1}':'';let pybody=hasBody?', "body": {"a": 1}':'';let dom=(x.allowed_domains.split(',')[0]||'api.example.com').trim().replace(/^\*\./,'api.');
  let origin=location.origin;
- let curl=`curl -X POST ${origin}/v1/proxy \\\n  -H "Authorization: Bearer ${tok}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"secret":"${x.key_name}","url":"https://${dom}/v1/...","method":"GET"}'`;
- let py=`import httpx\nr = httpx.post("${origin}/v1/proxy",\n    headers={"Authorization": "Bearer ${tok}"},\n    json={"secret": "${x.key_name}",\n          "url": "https://${dom}/v1/...", "method": "GET"})\nprint(r.text)`;
+ let payload=JSON.stringify({secret:x.key_name,url:"https://"+dom+path,method:method,...(hasBody?{body:{a:1}}:{})});
+ let sq=s=>"'"+String(s).replace(/'/g,"'\\''")+"'";
+ let curl=`curl -X ${method} ${origin}/v1/proxy \\\n  -H "Authorization: Bearer ${tok}" \\\n  -H "Content-Type: application/json" \\\n  -d ${sq(payload)}`;
+ let py=`import httpx\nr = httpx.request("${method}", "${origin}/v1/proxy",\n    headers={"Authorization": "Bearer ${tok}"},\n    json=${JSON.stringify(JSON.parse(payload))})\nprint(r.text)`;
  return `<div class="example"><div class="exhead"><span>${I[lang].callcurl}</span><button class="ghost" onclick="copyText(this)" data-t="${esc(curl)}">${I[lang].copy}</button></div><pre>${esc(curl)}</pre>
  <div class="exhead"><span>${I[lang].callpy}</span><button class="ghost" onclick="copyText(this)" data-t="${esc(py)}">${I[lang].copy}</button></div><pre>${esc(py)}</pre></div>`}
 async function copyText(btn){try{await navigator.clipboard.writeText(btn.dataset.t);for(let k in newTok)if(btn.dataset.t.includes(newTok[k].token))newTok[k].copied=true;toast(I[lang].copied)}catch(e){prompt(I[lang].copy,btn.dataset.t)}}
-function toggleTok(id){openTok=openTok==id?null:id;renderSecrets()}
+function toggleTok(id){openTok=openTok==id?null:id;window.__restoreFocusSid=id;renderSecrets()}
+document.getElementById('slist').addEventListener('click',e=>{if(e.target.closest('.mobgen'))return;let tr=e.target.closest('tr.mobstrip');if(!tr)return;let b=tr.querySelector('.mobmain');if(b)toggleTok(+b.dataset.sid)});
+document.getElementById('slist').addEventListener('contextmenu',e=>{if(e.target.closest('tr.mobstrip'))e.preventDefault()});
+document.getElementById('mainview').addEventListener('click',e=>{if(e.target.closest('#sortbtn')||e.target.closest('#sortheadbtn')||e.target.closest('th[data-sort]'))toggleSort()});
 function syncInjName(){let d={bearer:'Authorization',header:'X-API-Key',query:'api_key'};
  if(['Authorization','X-API-Key','api_key',''].includes(sinjname.value.trim()))sinjname.value=d[sinj.value]}
 function syncEdit(){let x=secrets.find(s=>s.key_name==skey.value.trim());
@@ -2312,31 +2821,50 @@ function syncEdit(){let x=secrets.find(s=>s.key_name==skey.value.trim());
   autoFill=true}
  else if(autoFill){sinj.value='bearer';sinjname.value='Authorization';
   if(sdom.value==filledDom)sdom.value='';filledDom=null;autoFill=false}}
-function openAdd(){dlgtitle.textContent=I[lang].addkey;skey.value='';skey.readOnly=false;sval.value='';sval.placeholder='sk-...';
+function openAdd(){dlgtitle.textContent=I[lang].addkey;skey.value='';skey.readOnly=false;sval.value='';sval.placeholder='sk-...';sval.type='password';let _eb1=document.getElementById('svaleye');if(_eb1)_eb1.textContent=I[lang].showval;
  sdom.value='';sinj.value='bearer';sinjname.value='Authorization';filledDom=null;autoFill=false;
  document.getElementById('keydlg').showModal();skey.focus()}
 function openEdit(id){let x=secrets.find(s=>s.id==id);if(!x)return;
- dlgtitle.textContent=I[lang].edit;skey.value=x.key_name;skey.readOnly=true;sval.value='';sval.placeholder=I[lang].editvalue;
+ dlgtitle.textContent=I[lang].edit;skey.value=x.key_name;skey.readOnly=true;sval.value='';sval.placeholder=I[lang].editvalue;sval.type='password';let _eb2=document.getElementById('svaleye');if(_eb2)_eb2.textContent=I[lang].showval;
  sdom.value=x.allowed_domains||'';filledDom=sdom.value;autoFill=true;sinj.value=x.inject_type||'bearer';sinjname.value=x.inject_name||'Authorization';
  document.getElementById('keydlg').showModal();sval.focus()}
 function closeDlg(){document.getElementById('keydlg').close()}
 document.getElementById('keydlg').addEventListener('click',e=>{if(e.target.id=='keydlg')closeDlg()});
 async function addSecret(){let b=document.getElementById('keysave');if(b.disabled)return;b.disabled=true;
  try{await api('POST','/api/secrets',{key_name:skey.value,value:sval.value,allowed_domains:sdom.value,inject_type:sinj.value,inject_name:sinjname.value});sval.value='';closeDlg();toast(I[lang].saved);await refreshAfterSuccess(load)}catch(e){toast(errorText(e))}finally{b.disabled=false}}
-async function delSecret(id,name,btn){if(btn&&btn.disabled)return;if(!confirm(I[lang].confirmdel+' '+(name||'')))return;if(btn)btn.disabled=true;
+async function delSecret(id,name,btn){if(btn&&btn.disabled)return;if(!await cfAsk(I[lang].cfdelete,name||'',I[lang].del))return;if(btn)btn.disabled=true;
  try{await api('DELETE',`/api/secrets/${id}`);delete newTok[id];toast(I[lang].deleted);await refreshAfterSuccess(load)}catch(e){toast(errorText(e));if(btn)btn.disabled=false}}
 async function toggleFetch(id,box){let on=box.checked;box.disabled=true;
  try{await api('PUT',`/api/secrets/${id}`,{allow_fetch:on});
  let x=secrets.find(v=>v.id==id);if(x)x.allow_fetch=on?1:0;renderPending();toast(I[lang].saved)}
  catch(e){box.checked=!on;toast(errorText(e))}finally{box.disabled=false}}
-async function addToken(id,btn){if(btn&&btn.disabled)return;
- if(newTok[id]&&!confirm(I[lang].tokoverwrite))return;
- if(btn)btn.disabled=true;let note=document.getElementById('note-'+id).value;
- try{let d=await api('POST',`/api/secrets/${id}/tokens`,{name:note});
- newTok[id]={token:d.token,status:d.status,token_id:d.token_id};openTok=id;toast(I[lang].tokengot);
- renderSecrets();  /* show the once-only token before any refresh can fail */
+let tokDlgMode='edit',genTokId=null;
+function tokDlgSave(){if(tokDlgMode=='create')createTokSave();else if(tokDlgMode=='rename')renameSave();else saveTok()}
+async function openGenTok(id,btn){if(btn&&btn.disabled)return;
+ if(newTok[id]&&!await cfAsk(I[lang].tokoverwrite,'',I[lang].gentoken))return;
+ genTokId=id;tokDlgMode='create';
+ let _n=document.getElementById('note-'+id);te_name.value=_n?_n.value:'';
+ let _m=document.getElementById('meth-'+id);te_meth.value=_m?_m.value:'';
+ let _p=document.getElementById('path-'+id);te_path.value=_p?_p.value:'';
+ let _t=document.getElementById('tokdlg-title');if(_t)_t.textContent=I[lang].gentoken;
+ let _k=te_exp.querySelector('option[value="keep"]');if(_k)_k.style.display='none';
+ te_exp.value='never';
+ document.getElementById('tokdlg').showModal();te_name.focus()}
+function showTokResult(x,tk){let _n=newTok[x.id];if(!_n)return;let _h='';if(_n.status=='pending')_h+='<div class="empty">'+I[lang].pendingnote+'</div>';_h+='<div class="tokrhead"><b>'+esc(x.key_name)+'</b><button class="ghost" id="tokrcopy" onclick="copyText(this)" data-t="'+esc(_n.token)+'">'+I[lang].copy+'</button></div>';_h+='<div class="tokrplain" id="tokrplain">'+esc(_n.token)+'</div>'+exampleHtml(x,_n.token,_n.methods,_n.paths);document.getElementById('tokrbody').innerHTML=_h;let _d=document.getElementById('tokrdlg');if(!_d.open)_d.showModal();let _c=document.getElementById('tokrcopy');if(_c)_c.focus()}
+async function createTokSave(){let id=genTokId;if(id==null)return;let b=document.getElementById('te_save');if(b.disabled)return;b.disabled=true;
+ let _b={name:te_name.value.trim()};
+ let _ev=te_exp.value;if(_ev&&_ev!='never')_b.expires_in_days=parseInt(_ev,10);
+ let _mv=te_meth.value.trim();if(_mv)_b.allowed_methods=_mv;
+ let _pv=te_path.value.trim();if(_pv)_b.allowed_paths=_pv;
+ try{let d=await api('POST',`/api/secrets/${id}/tokens`,_b);
+ newTok[id]={token:d.token,status:d.status,token_id:d.token_id,methods:d.allowed_methods||'',paths:d.allowed_paths||''};openTok=id;toast(I[lang].tokengot);
+ document.getElementById('tokdlg').close();
+ renderSecrets();try{let _x=secrets.find(v=>v.id==id);if(_x)showTokResult(_x,newTok[id])}catch(e){console.error(e)}
  try{await load()}catch(e){toast(I[lang].loadfail)}}
- catch(e){toast(errorText(e))}finally{if(btn)btn.disabled=false}}
+ catch(e){toast(errorText(e))}finally{b.disabled=false}}
+async function renameSave(){let b=document.getElementById('te_save');if(b.disabled)return;let v=te_name.value.trim();if(!v){toast(I[lang].requestfail);return}b.disabled=true;
+ try{await api('PATCH','/api/tokens/'+editingTok,{name:v});document.getElementById('tokdlg').close();toast(I[lang].saved);await refreshAfterSuccess(load)}catch(e){toast(errorText(e))}finally{b.disabled=false}}
+function toggleValVis(b){let i=document.getElementById('sval');let show=i.type=='password';i.type=show?'text':'password';b.textContent=show?I[lang].hideval:I[lang].showval;b.setAttribute('aria-label',show?I[lang].hideval:I[lang].showval)}
 async function decideTok(id,btn,action,okmsg){if(btn&&btn.disabled)return;
  let btns=btn?[...btn.parentElement.querySelectorAll('button')]:[];btns.forEach(b=>b.disabled=true);
  try{await api('POST',`/api/tokens/${id}/${action}`)}
@@ -2345,22 +2873,81 @@ async function decideTok(id,btn,action,okmsg){if(btn&&btn.disabled)return;
  try{await load()}catch(e){toast(I[lang].refreshfail);btns.forEach(b=>b.disabled=false)}}
 async function approveTok(id,btn){return decideTok(id,btn,'approve',I[lang].approved)}
 async function rejectTok(id,btn){return decideTok(id,btn,'reject',I[lang].rejected)}
-async function revoke(id,btn){if(btn&&btn.disabled)return;if(!confirm(I[lang].confirmdel))return;if(btn)btn.disabled=true;
+function findTok(id){for(const x of secrets){let t=(x.tokens||[]).find(t=>t.id===id);if(t)return {x,t}}return null}
+function openEditTok(id){let f=findTok(id);if(!f)return;editingTok=id;tokDlgMode='edit';let _t=document.getElementById('tokdlg-title');if(_t)_t.textContent=I[lang].editToken;let _k=te_exp.querySelector('option[value="keep"]');if(_k)_k.style.display='';
+ te_name.value=purposeOf(f.t);te_exp.value='keep';te_meth.value=f.t.allowed_methods||'';te_path.value=f.t.allowed_paths||'';
+ document.getElementById('tokdlg').showModal();te_name.focus()}
+let editingTok=null;
+async function saveTok(){if(!editingTok)return;let b=document.getElementById('te_save');if(b.disabled)return;b.disabled=true;
+ let _b={name:te_name.value.trim(),allowed_methods:te_meth.value.trim(),allowed_paths:te_path.value.trim()};
+ let ev=te_exp.value;if(ev==='never')_b.expires_in_days=0;else if(ev!=='keep')_b.expires_in_days=parseInt(ev,10);
+ try{await api('PATCH','/api/tokens/'+editingTok,_b);document.getElementById('tokdlg').close();toast(I[lang].saved);await refreshAfterSuccess(load)}
+ catch(e){toast(errorText(e))}finally{b.disabled=false}}
+async function renewTok(id,btn){if(btn&&btn.disabled)return;if(btn)btn.disabled=true;
+ try{await api('PATCH','/api/tokens/'+id,{expires_in_days:30});toast(I[lang].saved);await refreshAfterSuccess(load)}catch(e){toast(errorText(e));if(btn)btn.disabled=false}}
+async function purgeStale(btn){if(btn&&btn.disabled)return;if(!await cfAsk(I[lang].cfdelete,'',I[lang].purgeExpired))return;if(btn)btn.disabled=true;
+ try{let d=await api('POST','/api/tokens/purge-expired');toast(I[lang].deletedn.replace('{n}',d.deleted));await refreshAfterSuccess(load)}catch(e){toast(errorText(e));if(btn)btn.disabled=false}}
+async function renameTok(id,btn){if(btn&&btn.disabled)return;let f=findTok(id);if(!f)return;editingTok=id;tokDlgMode='rename';
+ te_name.value=f.t.name||'';
+ let _t=document.getElementById('tokdlg-title');if(_t)_t.textContent=I[lang].rename;
+ let _k=te_exp.querySelector('option[value="keep"]');if(_k)_k.style.display='none';
+ te_exp.value='never';te_meth.value=f.t.allowed_methods||'';te_path.value=f.t.allowed_paths||'';
+ document.getElementById('tokdlg').showModal();te_name.focus();te_name.select()}
+async function revoke(id,btn){if(btn&&btn.disabled)return;let _f=findTok(id);let _tn=_f?((purposeOf(_f.t)||('#'+id))+' #'+id):('#'+id);if(!await cfAsk(I[lang].cfrevoke,_tn,I[lang].revoke))return;if(btn)btn.disabled=true;
  try{await api('DELETE',`/api/tokens/${id}`);toast(I[lang].revoked);await refreshAfterSuccess(load)}catch(e){toast(errorText(e));if(btn)btn.disabled=false}}
+async function purgeTok(id,btn){if(btn&&btn.disabled)return;let _f=findTok(id);let _tn=_f?((purposeOf(_f.t)||('#'+id))+' #'+id):('#'+id);if(!await cfAsk(I[lang].cfdelete,_tn,I[lang].del))return;if(btn)btn.disabled=true;
+ try{await api('DELETE',`/api/tokens/${id}/purge`);toast(I[lang].deleted);await refreshAfterSuccess(load)}catch(e){toast(errorText(e));if(btn)btn.disabled=false}}
 async function openUsers(btn){if(btn&&btn.disabled)return;if(btn)btn.disabled=true;
  try{await loadUsers();document.getElementById('userdlg').showModal()}catch(e){toast(errorText(e))}finally{if(btn)btn.disabled=false}}
 async function loadUsers(){let us=await api('GET','/api/users');
  ulist.innerHTML=us.length?us.map(x=>`<div class="item"><span>${esc(x.username)}</span><button class="danger" data-name="${esc(x.username)}" onclick="delUser(this.dataset.name,this)">${I[lang].del}</button></div>`).join(''):`<div class="empty">${I[lang].nosub}</div>`}
 async function addUser(){let b=document.getElementById('usersave');if(b.disabled)return;b.disabled=true;
  try{await api('POST','/api/users',{username:newu.value.trim(),password:newp.value});newu.value='';newp.value='';toast(I[lang].subcreated);await refreshAfterSuccess(loadUsers)}catch(e){toast(errorText(e))}finally{b.disabled=false}}
-async function delUser(name,btn){if(btn&&btn.disabled)return;if(!confirm(I[lang].confirmdel+' '+name))return;if(btn)btn.disabled=true;
+async function delUser(name,btn){if(btn&&btn.disabled)return;if(!await cfAsk(I[lang].cfdelete,name,I[lang].del))return;if(btn)btn.disabled=true;
  try{await api('DELETE','/api/users/'+encodeURIComponent(name));toast(I[lang].subdeleted);await refreshAfterSuccess(loadUsers,load)}catch(e){toast(errorText(e));if(btn)btn.disabled=false}}
 function startupFail(e){lerr.textContent=I[lang].startupfail;document.getElementById('retrybtn').style.display='block'}
 async function retryShow(){document.getElementById('retrybtn').style.display='none';lerr.textContent='';try{await show()}catch(e){startupFail(e)}}
+let cfResolve=null;
+function cfAsk(msg,target,oklabel){return new Promise(res=>{cfResolve=res;
+ document.getElementById('cf-title').textContent=I[lang].confirmTitle;
+ let m=document.getElementById('cfmsg');m.textContent=msg;
+ if(target){let b=document.createElement('b');b.textContent=' '+target;m.appendChild(b)}
+ let ok=document.getElementById('cfok');ok.textContent=oklabel||I[lang].del;
+ document.getElementById('cfdlg').showModal();document.getElementById('cfcancel').focus()})}
+function cfDone(v){let d=document.getElementById('cfdlg');if(d.open)d.close();if(cfResolve){let r=cfResolve;cfResolve=null;r(v)}}
+document.getElementById('cfok').addEventListener('click',()=>cfDone(true));
+document.getElementById('cfcancel').addEventListener('click',()=>cfDone(false));
+document.getElementById('cfdlg').addEventListener('cancel',()=>{if(cfResolve){let r=cfResolve;cfResolve=null;r(false)}});
+document.getElementById('cfdlg').addEventListener('click',e=>{if(e.target.id=='cfdlg')cfDone(false)});
 applyLang();show().catch(startupFail)
 </script></body></html>"""
 
+def _secure_db_perms():
+    for p in (DB_PATH, DB_PATH + "-wal", DB_PATH + "-shm"):
+        try: os.chmod(p, 0o600)
+        except OSError: pass
+
+_PRE_IMPORT_RE = re.compile(r"^okey\.db\.pre-import-\d{8}-\d{6}-[0-9a-f]{6}\.db$")
+def _prune_pre_import_snapshots(keep=5):
+    # Keep only the newest N auto rollback snapshots; never touch manual
+    # backups or any file not matching the exact generated name pattern.
+    try:
+        names = [n for n in os.listdir(DATA_DIR) if _PRE_IMPORT_RE.fullmatch(n)]
+        def _key(n):
+            try: st = os.stat(os.path.join(DATA_DIR, n))
+            except OSError: return (0, n)
+            return (st.st_mtime, n)
+        names.sort(key=_key, reverse=True)
+        for n in names[keep:]:
+            for suf in ("", "-wal", "-shm"):
+                try: os.unlink(os.path.join(DATA_DIR, n + suf))
+                except OSError: pass
+    except OSError:
+        pass
+
 init_db()
+_secure_db_perms()
+_prune_pre_import_snapshots(5)
 
 def _verify_master_key():
     # A wrong master.key must not start silently: new secrets would be

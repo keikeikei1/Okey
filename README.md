@@ -1,7 +1,5 @@
 # Okey 极简密钥中心 / Minimal Secret Center
 
-个人密钥极简保存中心。所有 API 密钥集中存在这里，程序通过令牌调用，密钥本身不出软件。换密钥时只改这一处，不用去每个程序里改配置，也不用每次跑官网重新复制。
-
 中文：极简 Key 存放调用中心，一张密钥表、无分组。密钥默认不出软件：程序带单把密钥的令牌请求
 `POST /v1/proxy`，中心校验域名白名单后注入密钥转发，响应中密钥明文打码。
 取用模式 `GET /v1/secrets` 默认关闭，按密钥开关打开才允许，且仅主账号令牌可取用；分账号令牌只能代理调用，禁止明文取用。
@@ -44,7 +42,7 @@ or upload the .key file (raw 32 bytes or 64-char hex text) on the
 create-admin page: it replaces the auto-generated key and is
 never echoed back; leave it empty to auto-generate.
 上游代理 UPSTREAM_PROXY 环境变量配置，可设空关闭（compose 里 `.env` 写
-`UPSTREAM_PROXY=` 即直连；不写则用 compose 默认代理）。服务 32 线程
+`UPSTREAM_PROXY=` 即直连；compose 默认直连，需要时在 `.env` 设置代理地址）。服务 32 线程
 （`THREADS` 可调），单令牌代理并发上限 8（`TOKEN_CONCURRENCY` 可调），
 慢调用不会卡死界面与健康检查。代理响应默认最多 32 MiB（按解压后字节计），
 总时长最多 120 秒，可用 `MAX_PROXY_RESPONSE_BYTES` 与
@@ -60,6 +58,16 @@ curl -X POST http://<your-server-ip>:8210/v1/proxy \
   -H "Authorization: Bearer <token>" -H 'Content-Type: application/json' \
   -d '{"secret":"API_KEY","url":"https://api.example.com/v1/x","method":"POST","body":{"a":1}}'
 ```
+
+## 令牌管理 / Tokens
+- 建令牌可填用途（`name`）、有效期（`expires_in_days` 1–3650，不填永不过期）、允许方法（`allowed_methods`）和允许路径前缀（`allowed_paths`，逗号分隔）。
+- 过期令牌自动 401；受限令牌只能代理调用，`GET /v1/secrets` 明文取用返回 403；设置 `allowed_paths` 时按 URL 规范化后的路径匹配，百分号编码路径一律拒绝。
+- 界面显示每条令牌的申请人（`created_by`）、用途、状态、创建/到期时间、最近使用时间与 IP、调用次数（含成功 `ok_calls`/失败 `fail_calls`）、限制；支持编辑（`PATCH /api/tokens/<id>` 改用途/到期/限制，其中到期和限制仅管理员可改）、续期 30 天、吊销、彻底删除（`DELETE /api/tokens/<id>/purge`，仅限已吊销/已拒绝/已过期，审计保留），管理员可一键「清理失效令牌」（`POST /api/tokens/purge-expired`）。
+- 界面搜索支持键名、令牌用途、申请人；快到期（≤7 天）的令牌高亮显示剩余天数；审计日志支持操作人/动作/起止日期筛选（`actor/action/from/to`）。
+- 已吊销/已拒绝/已过期令牌默认折叠在「已吊销/已拒绝/已过期」里，默认只显示有效/待审批令牌。
+- 预导入回滚快照 `data/okey.db.pre-import-*.db` 只保留最近 5 份（启动和每次导入结束时清理旧的；只删自动生成的快照，不动手动导出的备份）。
+- 审计日志支持按操作人/动作/时间筛选（`actor/action/from/to`），`GET /api/audit/verify` 校验哈希链完整性。
+- ntfy 通知（`NTFY_URL`/`NTFY_TOPIC`/`NTFY_AUTH`）：分账号申请令牌待审批提醒，以及同 IP 5 分钟内登录失败 ≥5 次、1 分钟内无效令牌请求 ≥20 次的安全告警（冷却 1 小时）。
 
 ## 备份 / Backup
 界面右上角导出图标可下载备份数据库：密钥值为 AES-256-GCM 密文、不含主密钥，
@@ -80,6 +88,7 @@ curl -X POST http://<your-server-ip>:8210/v1/proxy \
 导入后不用重新登录。导入已成功但完成审计写入失败时返回成功加警告，
 不要重复导入。导入上限单独放宽（默认 256MB，`MAX_IMPORT_BYTES` 可调），
 不受一般请求体 10MB 上限影响，日志再多导出的备份也能导回。
+自动预导入快照只用于手动回滚，不含导入所需的有效 HMAC，不能经导入弹窗再次上传；要撤销已成功导入，需按下方手动文件恢复步骤操作。手动恢复会恢复快照中的账号，与导入弹窗保留当前账号不同。
 手动恢复也可以：停容器，删除 `data/okey.db-wal` 与
 `data/okey.db-shm`（防旧 WAL 回放），把备份文件放回 `data/okey.db`，
 放回原主密钥 `secrets/master.key`（权限 600），启动。
@@ -93,9 +102,10 @@ unique-constraint/admin/decrypt checks
 (unsigned or old-signature backups are refused; re-export with the
 current version); import first closes the gate and drains in-flight
 requests (aborting with 503 on timeout) before restoring;
-auto-snapshots
-the current DB into `data/okey.db.pre-import-*.db` first; manual file
-restore also works (manual restore replaces accounts too).
+auto-snapshots the current DB into `data/okey.db.pre-import-*.db` first.
+Those pre-import snapshots are rollback copies without a valid import HMAC,
+so the import dialog rejects them; use the manual file-restore steps above to
+undo a completed import. Manual restore also restores the snapshot's accounts.
 主密钥文件缺失但数据库里有密钥时，程序拒绝启动并报错，不会静默生成新主密钥。
 主密钥与已有密钥不匹配（换错 key）且已有账号时同样拒绝启动，防新旧密钥混写孤儿化。
 主密钥文件权限必须恰为 `600`，否则服务拒绝启动。
@@ -127,11 +137,13 @@ Stopping the container keeps the bind-mounted database and master key. Permanent
   分流 DNS / DNS rebinding 把域名指到私网也进不去；TLS SNI、证书校验和 Host 头
   仍用原域名。代价：本地解析不到的域名直接 502（不靠代理解析兜底），
   本地解析若返回 fake-ip 等非全局地址会被拒绝。
+  每个 HTTPS 域名使用独立的连接池（按主机名隔离），不同域名解析到同一 IP
+  也不会共用 TLS 连接，避免跳过另一域名的证书/SNI 校验。
 - tokenless / Gatehouse 设计: 写只不可读（界面只显示末4位）、域名白名单、响应打码（原文、URL 编码大小写、quote_plus、JSON 转义形式与响应头）、审计失败关闭（审计写失败拒绝代理/取用/导出/登录；增删改密钥、建/吊销/审批令牌、改密码、建/删分账号与审计同事务，审计写失败整笔回滚返回 503，不留无审计的变更）。打码是防误回显的纵深防御：Base64、十六进制、分段拼接等变体无法靠字符串打码完全防住，不保证恶意上游无法编码泄露；真正边界是域名白名单和不调用不可信上游。
 - NIST SP 800-57: 密钥用途分离（HKDF 派生加密/会话子密钥）、主密钥约1年轮换建议、AES-256 强度、生命周期（生成/使用/吊销/销毁）。
 - 令牌 256-bit 随机、只存 SHA-256 哈希；AES-256-GCM 每条独立 nonce、AAD 绑定键名（旧项目数据保留原 AAD 迁移）；
   审计日志使用长度前缀字段编码的哈希链（兼容验证旧版分隔符链）；SQL 参数化；XSS 转义；CSP 等安全头；请求体与代理响应体/时长上限。
-- 审计 CSV 导出做公式注入中和（单元格首字符 `= + - @` 等前置单引号），Excel/LibreOffice 打开不会执行公式。
+- 审计 CSV 导出做公式注入中和（单元格首字符或前导空白/换行后为 `= + - @` 等公式字符时前置单引号），Excel/LibreOffice 打开不会执行公式。
 - 限流表带锁+硬上限（1 万键 LRU 淘汰）；`/v1` 无效/缺失令牌按 IP 限流（60 次/分钟），随机伪造令牌不会刷大内存；有效令牌单独 600 次/分钟。
 
 ## 分账号 / Sub-accounts
@@ -146,7 +158,7 @@ export, user management, or audit-log access (admin only; sub-account actions
 are still audited). Deleting a sub-account revokes all its tokens.
 分账号建令牌时经 ntfy 通知主账号（登录/吊销不通知，失败不阻塞）：
 环境变量 `NTFY_URL`（设空关闭）、`NTFY_TOPIC`（默认 alerts）、
-`NTFY_AUTH`（user:password，只走环境变量/.env，不硬编码）。Compose 未显式设置 `NTFY_URL` 时默认使用 `http://<your-server-ip>:8095`；该 HTTP 地址仅适用于可信局域网。通知包含分账号名、密钥名和备注，不包含令牌明文；若不需要通知，在 `.env` 中设置 `NTFY_URL=`，或改为你信任的通知服务地址。
+`NTFY_AUTH`（user:password，只走环境变量/.env，不硬编码）。Compose 默认不设置 `NTFY_URL`（通知关闭）；需要通知时在 `.env` 中设置 `NTFY_URL=http://<your-server-ip>:8095` 等你信任的通知服务地址，该 HTTP 地址仅适用于可信局域网。通知包含分账号名、密钥名和备注，不包含令牌明文。
 分账号建令牌先挂起待审批（状态 pending，令牌暂不可用），ntfy 通知主账号（建令牌限流：分账号 10 次/5 分钟、主账号 60 次/5 分钟，通知 60 秒内合并）；
 主账号界面「待审批令牌」列表批准后生效、拒绝则作废（rejected）。
 分账号界面显示令牌状态待审批/已生效/已拒绝。主账号自己建令牌免审批。
@@ -154,3 +166,13 @@ are still audited). Deleting a sub-account revokes all its tokens.
 AI 调用：`GET /api/help` 纯文本全流程说明（登录→建令牌→等审批→代理调用），
 默认英文，带 `Accept-Language: zh` 或 `?lang=zh` 返回中文（`?lang=en` 强制英文）；
 `GET /api/my/tokens`、`GET /api/tokens/<id>` 查令牌审批状态。
+
+## 更新记录 / Changelog
+
+### 2026-12-28
+- 令牌：新增有效期（1–3650 天）、允许方法与允许路径限制、用量统计（成功/失败次数、最近使用）、续期与彻底删除（purge）、管理员一键清理失效令牌。
+- 分账号：申请令牌挂起待审批，ntfy 通知主账号；批准/拒绝入审计；`GET /api/my/tokens`、`GET /api/tokens/<id>` 查询审批状态与限制。
+- 审计：操作人/动作/日期筛选、CSV 导出（公式注入中和）、`GET /api/audit/verify` 哈希链校验；审计写失败时敏感操作整笔回滚。
+- 备份：预导入回滚快照只保留最近 5 份；备份尾字节严格校验；短密钥跳过脱敏避免误伤；示例命令引号转义修复。
+- 安全：登录限流与安全告警（同 IP 登录失败、无效令牌请求）、移除密钥末 4 位指纹展示、请求头去重。
+- 界面：手机端紧凑条目、原地展开、排序切换、长按不弹系统菜单；键名/值列不换行、域名可断行、窄屏隐藏注入方式列；确认弹窗统一、待审角标、表头排序、favicon。
