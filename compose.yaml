@@ -1,7 +1,8 @@
 services:
   okey:
-    build: .
-    image: okey:1.0.0
+    image: ghcr.io/keikeikei1/okey:latest
+    # 本地构建备选：取消下行注释并注释上一行 image
+    # build: .
     container_name: okey
     restart: unless-stopped
     cap_drop: [ALL]

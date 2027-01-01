@@ -27,7 +27,7 @@ threading.Thread(target=srv.serve_forever, daemon=True).start()
 c = m.app.test_client()
 assert c.get("/healthz").status_code == 200
 # first run: no default admin, UI must show create-admin
-r = c.get("/api/me"); assert r.get_json() == {"user": None, "role": None, "needs_setup": True}, r.data
+r = c.get("/api/me"); assert r.get_json() == {"user": None, "role": None, "needs_setup": True, "totp_enabled": False}, r.data
 assert c.post("/api/login", json={"username":"kk","password":"whatever123"}).status_code == 401
 # setup validation: short password / mismatch rejected, still needs setup
 assert c.post("/api/setup", json={"username":"kk","password":"short","confirm_password":"short"}).status_code == 400
@@ -42,13 +42,15 @@ assert r.headers.get("Cache-Control") == "no-store"
 _c = m.db(); _acts = [x[0] for x in _c.execute("SELECT action FROM audit").fetchall()]
 _details = " ".join(x[0] or "" for x in _c.execute("SELECT detail FROM audit").fetchall()); _c.close()
 assert "master_key_shown" in _acts and _mk not in _details
-r = c.get("/api/me"); assert r.get_json() == {"user": "kk", "role": "admin", "needs_setup": False}, r.data
+r = c.get("/api/me"); assert r.get_json() == {"user": "kk", "role": "admin", "needs_setup": False, "totp_enabled": False}, r.data
 # setup endpoint closed once an admin exists
 _r2 = c.post("/api/setup", json={"username":"evil","password":"testpass123","confirm_password":"testpass123"})
 assert _r2.status_code == 403 and "master_key" not in (_r2.get_json() or {})
 # logout, then normal login flow
 csrf0 = c.get_cookie("okey_csrf").value
 assert c.post("/api/logout", headers={"X-CSRF-Token": csrf0}).status_code == 200
+_c = m.db(); _logout_rows = _c.execute("SELECT actor,action FROM audit WHERE action='logout'").fetchall(); _c.close()
+assert len(_logout_rows) == 1 and _logout_rows[0][0] == "kk", _logout_rows
 assert c.post("/api/login", json={"username":"kk","password":"wrong"}).status_code == 401
 r = c.post("/api/login", json={"username":"kk","password":"testpass123"}); assert r.status_code == 200, r.data
 assert "master_key" not in r.get_json()  # never shown again
@@ -459,11 +461,11 @@ assert m.NTFY_URL == ""
 _calls = []
 _real_post = m.httpx.post
 m.httpx.post = lambda url, **kw: _calls.append((url, kw))
-m.NTFY_URL, m.NTFY_TOPIC, m.NTFY_AUTH = "http://ntfy:8095", "alerts", "user:password"
+m.NTFY_URL, m.NTFY_TOPIC, m.NTFY_AUTH = "http://ntfy:8095", "alerts", "wmbxyt:secretpw"
 m._notify_send("hello")
 assert _calls and _calls[0][0] == "http://ntfy:8095/alerts", _calls
 assert _calls[0][1]["headers"]["Authorization"].startswith("Basic "), _calls
-assert b"password" not in _calls[0][1]["content"]
+assert b"secretpw" not in _calls[0][1]["content"]
 m.httpx.post = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("down"))
 m._notify_send("hello")  # must not raise
 m.httpx.post = _real_post; m.NTFY_URL = ""; m.NTFY_AUTH = ""
@@ -498,7 +500,7 @@ assert c.post("/api/users", json={"username":"alice","password":"subpass123"}, h
 assert [x["username"] for x in c.get("/api/users").get_json()] == ["alice"]
 sc = m.app.test_client()
 assert sc.post("/api/login", json={"username":"alice","password":"subpass123"}).status_code == 200
-assert sc.get("/api/me").get_json() == {"user":"alice","role":"sub","needs_setup":False}
+assert sc.get("/api/me").get_json() == {"user":"alice","role":"sub","needs_setup":False,"totp_enabled":False}
 SH = {"X-CSRF-Token": sc.get_cookie("okey_csrf").value}
 sdata = sc.get("/api/secrets").get_json()
 assert len(sdata) == 1 and "last4" not in sdata[0] and sdata[0]["tokens"] == [], sdata  # no value hint, admin tokens hidden
@@ -579,8 +581,11 @@ assert c.delete("/api/users/kk", headers=H).status_code == 404  # admin cannot b
 aud = c.get("/api/audit").get_json()
 assert any(a["action"]=="subaccount_delete" and "alice" in a["detail"] for a in aud)
 # UI markers for sub-accounts / role gating
-assert "usersbtn" in html and '<dialog id="userdlg" aria-labelledby="userdlg-title">' in html and "subaccounts:'分账号'" in html
-assert '<h3 id="userdlg-title" data-i="subaccounts"></h3>' in html
+assert "usersbtn" in html and '<div id="usersview" style="display:none">' in html and "subaccounts:'分账号'" in html
+assert 'userdlg' not in html  # sub-accounts are a main view, not a settings dialog
+assert html.index('id="usersview"') < html.index('id="ulist"') < html.index('id="applyresult"')
+assert '<div class="applyhead">${I[lang].applykey}</div>' in html
+assert 'aks.filter(a=>a.username==x.username&&!a.revoked)' in html  # revoked apply keys disappear from list
 assert '<label class="fl" for="newu" data-i="username"></label><input id="newu" autocomplete="off">' in html
 assert '<label class="fl" for="newp" data-i="password"></label><input id="newp" type="password"' in html
 assert 'esc(auditAction(x.action))' in html
@@ -594,6 +599,7 @@ for _event, _zh, _en in (
     ("fetch_denied", "密钥取用被拒绝", "Secret fetch denied"),
     ("login", "登录成功", "Logged in"),
     ("login_failed", "登录失败", "Login failed"),
+    ("logout", "退出登录", "Logged out"),
     ("master_key_imported", "导入主密钥", "Master key imported"),
     ("master_key_shown", "显示主密钥", "Master key displayed"),
     ("password_change", "修改密码", "Password changed"),
@@ -654,7 +660,7 @@ assert {"invalid allowed_domains", "wildcard too broad", "invalid inject_name", 
 _compose = open(os.path.join(os.path.dirname(__file__), "compose.yaml"), encoding="utf-8").read()
 _readme = open(os.path.join(os.path.dirname(__file__), "README.md"), encoding="utf-8").read()
 assert "NTFY_URL: ${NTFY_URL-}" in _compose
-assert "Compose 默认不设置 `NTFY_URL`（通知关闭）" in _readme
+assert "NTFY_TOPIC:-alerts" in _compose
 assert "rm -rf" not in _readme
 
 # revoke token
@@ -957,7 +963,7 @@ assert c.delete(f"/api/secrets/{_mid}", headers=H).status_code == 200
 _users_before = sorted(r[0] for r in m.db().execute("SELECT username FROM users"))
 _r = _upload(_mutated_bak("UPDATE users SET username='oldadmin' WHERE role='admin'"))
 assert _r.status_code == 400 and "signature" in _r.get_json()["error"], _r.data
-assert c.get("/api/me").get_json() == {"user": "kk", "role": "admin", "needs_setup": False}
+assert c.get("/api/me").get_json() == {"user": "kk", "role": "admin", "needs_setup": False, "totp_enabled": False}
 assert sorted(r[0] for r in m.db().execute("SELECT username FROM users")) == _users_before
 assert m.app.test_client().post("/api/login",
     json={"username": "oldadmin", "password": "testpass123"}).status_code == 401
@@ -1051,7 +1057,9 @@ print("SETUP-RACE-OK")
 _r = subprocess.run([sys.executable, "-c", _e2e5], capture_output=True, text=True,
                     cwd=os.path.dirname(os.path.abspath(__file__)))
 assert _r.returncode == 0 and "SETUP-RACE-OK" in _r.stdout, (_r.stdout, _r.stderr)
-# setup audit failure: master key still shown once, with explicit warning
+# setup audit failure is a failure: admin insert rolled back, no master key
+# returned, no audit rows left behind; retry after audit recovers works.
+# logout audit failure must also fail closed and keep the session alive.
 _e2e6 = r"""
 import os, tempfile
 tmp = tempfile.mkdtemp()
@@ -1060,16 +1068,64 @@ os.environ["MASTER_KEY_FILE"] = os.path.join(tmp, "master.key")
 os.environ["UPSTREAM_PROXY"] = ""
 import app as m
 _real = m.audit
-m.audit = lambda actor, action, detail="": action != "master_key_shown"
+m.audit = lambda actor, action, detail="", conn=None: action != "master_key_shown"
 c = m.app.test_client()
 r = c.post("/api/setup", json={"username": "kk", "password": "testpass123"})
+assert r.status_code == 503, (r.status_code, r.data)
+assert "master_key" not in (r.get_json() or {}), r.data
+_c = m.db()
+assert _c.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+assert _c.execute("SELECT COUNT(*) FROM audit").fetchone()[0] == 0
+_c.close()
+m.audit = _real
+r = c.post("/api/setup", json={"username": "kk", "password": "testpass123"})
 assert r.status_code == 200 and r.get_json().get("master_key") == m.MK.hex(), r.data
-assert "warning" in r.get_json(), r.data
-print("SETUP-AUDIT-WARN-OK")
+m.audit = lambda actor, action, detail="", conn=None: action != "logout"
+csrf = c.get_cookie("okey_csrf").value
+r = c.post("/api/logout", headers={"X-CSRF-Token": csrf})
+assert r.status_code == 503, (r.status_code, r.data)
+assert c.get("/api/me").get_json()["user"] == "kk"
+m.audit = _real
+r = c.post("/api/logout", headers={"X-CSRF-Token": csrf})
+assert r.status_code == 200, r.data
+_c = m.db(); acts = [x[0] for x in _c.execute("SELECT action FROM audit ORDER BY id")]; _c.close()
+assert acts.count("logout") == 1, acts
+print("SETUP-AUDIT-FAIL-OK")
 """
 _r = subprocess.run([sys.executable, "-c", _e2e6], capture_output=True, text=True,
                     cwd=os.path.dirname(os.path.abspath(__file__)))
-assert _r.returncode == 0 and "SETUP-AUDIT-WARN-OK" in _r.stdout, (_r.stdout, _r.stderr)
+assert _r.returncode == 0 and "SETUP-AUDIT-FAIL-OK" in _r.stdout, (_r.stdout, _r.stderr)
+# supplied-old-key path also fails closed when master_key_imported audit fails
+_e2e7 = r"""
+import os, tempfile
+tmp = tempfile.mkdtemp()
+os.environ["DATA_DIR"] = tmp
+os.environ["MASTER_KEY_FILE"] = os.path.join(tmp, "master.key")
+os.environ["UPSTREAM_PROXY"] = ""
+import app as m
+old_key = bytes(range(32))
+_real = m.audit
+m.audit = lambda actor, action, detail="", conn=None: action != "master_key_imported"
+c = m.app.test_client()
+r = c.post("/api/setup", json={"username": "kk", "password": "testpass123",
+                               "master_key": old_key.hex()})
+assert r.status_code == 503, (r.status_code, r.data)
+assert "master_key" not in (r.get_json() or {}), r.data
+_c = m.db()
+assert _c.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+assert _c.execute("SELECT COUNT(*) FROM audit").fetchone()[0] == 0
+_c.close()
+m.audit = _real
+r = c.post("/api/setup", json={"username": "kk", "password": "testpass123",
+                               "master_key": old_key.hex()})
+assert r.status_code == 200 and "master_key" not in r.get_json(), r.data
+_c = m.db(); acts = [x[0] for x in _c.execute("SELECT action FROM audit ORDER BY id")]; _c.close()
+assert acts == ["admin_create", "master_key_imported"], acts
+print("SETUP-IMPORT-AUDIT-FAIL-OK")
+"""
+_r = subprocess.run([sys.executable, "-c", _e2e7], capture_output=True, text=True,
+                    cwd=os.path.dirname(os.path.abspath(__file__)))
+assert _r.returncode == 0 and "SETUP-IMPORT-AUDIT-FAIL-OK" in _r.stdout, (_r.stdout, _r.stderr)
 
 # --- threads/dialog/session/import-limit/proxy-header regressions ---
 _src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py")).read()
@@ -1082,7 +1138,7 @@ assert "${UPSTREAM_PROXY-}" in _compose and "${UPSTREAM_PROXY:-" not in _compose
 # to render 0x0 inside the hidden main view (page looked frozen)
 _html6 = c.get("/").data.decode()
 assert _html6.index('id="logview"') < _html6.index('id="pwdlg"')
-assert _html6.index('id="logview"') < _html6.index('id="userdlg"')
+assert _html6.index('id="mainview"') < _html6.index('id="usersview"') < _html6.index('id="keydlg"')
 assert _html6.index('id="mainview"') < _html6.index('id="logview"') < _html6.index('id="keydlg"')
 # deleted + recreated same-name sub-account: old cookie must stay dead
 # (random initial session_version, not 0 again)
@@ -1778,7 +1834,9 @@ assert c.open(f"/api/tokens/{_edid}", method="PATCH", json={"expires_in_days":Tr
 assert c.open(f"/api/tokens/{_edid}", method="PATCH", json={"foo":1}, headers=H).status_code == 400
 # dot-segment / percent-encoded path bypass attempts must be denied (403 before DNS)
 for _pu in ("https://example.com/api/v1/chat/completions/../admin",
-            "https://example.com/api/v1/chat/completions/%2e%2e/admin"):
+            "https://example.com/api/v1/chat/completions/%2e%2e/admin",
+            "https://example.com/api/v1/chat/completions/..\\admin",
+            "https://example.com/api/v1/chat/completions/..;/admin"):
     _r = c.post("/v1/proxy", json={"secret":"FEAT_KEY","url":_pu,"method":"POST"}, headers=_fA)
     assert _r.status_code == 403 and "path" in _r.get_json()["error"], (_pu, _r.status_code)
 # fetch mode must not bypass token method/path restrictions
@@ -1872,4 +1930,186 @@ _html11 = c.get("/").data.decode()
 assert "JSON.stringify({secret:x.key_name" in _html11
 assert "replace(/'/g," in _html11 and "'\\\\''" in _html11 or "\\''" in _html11, "shell-quote escape present"
 assert "-d ${sq(payload)}" in _html11
+# ui pass: renew extends (never shortens), HTTP copy fallback, rename hides limits, fetch needs confirm
+_renew = _html11.split("async function renewTok",1)[1].split("async function purgeStale",1)[0]
+assert "expires_in_days:30}" not in _renew and "Math.max(0,_l)+30" in _renew and "_l===null)return" in _renew
+assert "t.expires_at?`<button class=\"ghost\" onclick=\"renewTok" in _html11
+assert "function copyLegacy" in _html11 and "execCommand('copy')" in _html11
+assert "tokDlgMode='rename';tokDlgLimits(false)" in _html11 and "tokDlgMode='edit';tokDlgLimits(true)" in _html11
+assert "cfAsk(I[lang].cffetch" in _html11
+# --- apply keys kka_ ---
+_ac = m.app.test_client()
+assert _ac.post("/api/login", json={"username":"kk","password":"testpass123"}).status_code == 200
+_AH = {"X-CSRF-Token": _ac.get_cookie("okey_csrf").value}
+_ac.post("/api/users", json={"username":"applybot","password":"applybot123"}, headers=_AH)
+_ac.post("/api/users", json={"username":"applybot2","password":"applybot123"}, headers=_AH)
+_r = _ac.post("/api/users/applybot/apply-keys", json={"name":"agent","allowed_secrets":"API_KEY"}, headers=_AH)
+assert _r.status_code == 200, _r.data
+_kka = _r.get_json()["apply_key"]; _kid = _r.get_json()["id"]
+assert _kka.startswith("kka_") and _r.get_json()["allowed_secrets"] == "API_KEY"
+assert abs(_r.get_json()["expires_at"] - (int(time.time()) + 90*86400)) <= 5
+# hash at rest only
+_db = m.db(); _row = _db.execute("SELECT key_hash FROM apply_keys WHERE id=?", (_kid,)).fetchone(); _db.close()
+import hashlib as _hl
+assert _row[0] == _hl.sha256(_kka.encode()).hexdigest() and _kka not in _row[0]
+_KH = {"Authorization": f"Bearer {_kka}"}
+# isolation: kka cannot proxy/fetch/list/approve/manage
+assert _ac.post("/v1/proxy", json={"secret":"API_KEY","url":"https://httpbin.org/get","method":"GET"}, headers=_KH).status_code == 401
+assert _ac.get("/v1/secrets", headers=_KH).status_code == 401
+assert m.app.test_client().get("/api/secrets", headers=_KH).status_code == 401
+assert m.app.test_client().get("/api/my/tokens", headers=_KH).status_code == 401
+assert m.app.test_client().post("/api/tokens/1/approve", headers=_KH).status_code in (401,403)
+assert m.app.test_client().get("/api/apply-keys", headers=_KH).status_code == 401
+assert m.app.test_client().delete(f"/api/apply-keys/{_kid}", headers=_KH).status_code in (401,403)
+# cookie-only apply rejected (no Bearer)
+assert _ac.post("/api/apply/tokens", json={"secret":"API_KEY","allowed_methods":"POST","allowed_paths":"/emails"}, headers=_AH).status_code == 401
+# mandatory restrictions
+assert _ac.post("/api/apply/tokens", json={"secret":"API_KEY"}, headers=_KH).status_code == 400
+assert _ac.post("/api/apply/tokens", json={"secret":"API_KEY","allowed_methods":"POST"}, headers=_KH).status_code == 400
+assert _ac.post("/api/apply/tokens", json={"secret":"API_KEY","allowed_methods":"BOGUS","allowed_paths":"/x"}, headers=_KH).status_code == 400
+assert _ac.post("/api/apply/tokens", json={"secret":"API_KEY","allowed_methods":"POST","allowed_paths":"../etc"}, headers=_KH).status_code == 400
+# allowlist
+assert _ac.post("/api/apply/tokens", json={"secret":"OTHER_KEY","allowed_methods":"POST","allowed_paths":"/x"}, headers=_KH).status_code == 403
+assert _ac.post("/api/apply/tokens", json={"secret":"NOPE","allowed_methods":"POST","allowed_paths":"/x"}, headers=_KH).status_code == 403
+# happy apply -> pending, unusable until approve
+_r = _ac.post("/api/apply/tokens", json={"secret":"API_KEY","name":"mail","allowed_methods":"POST","allowed_paths":"/emails","expires_in_days":30}, headers=_KH)
+assert _r.status_code == 200 and _r.get_json()["status"] == "pending", _r.data
+_ktok = _r.get_json()["token"]; _ktid = _r.get_json()["token_id"]
+assert _ac.post("/v1/proxy", json={"secret":"API_KEY","url":"https://httpbin.org/post","method":"POST"}, headers={"Authorization":f"Bearer {_ktok}"}).status_code == 401
+_mine = _ac.get("/api/apply/mine", headers=_KH).get_json()
+assert any(t["id"]==_ktid and t["status"]=="pending" and t["created_by"]=="applybot" for t in _mine)
+# audit marker
+_db = m.db(); _det = [x[0] for x in _db.execute("SELECT detail FROM audit WHERE action='token_create'").fetchall()]; _db.close()
+assert any(f"via apply#{_kid}" in d for d in _det), _det
+# approve -> status active via mine
+assert _ac.post(f"/api/tokens/{_ktid}/approve", headers=_AH).status_code == 200
+_mine = _ac.get("/api/apply/mine", headers=_KH).get_json()
+assert any(t["id"]==_ktid and t["status"]=="active" for t in _mine)
+# sub cannot issue/list/revoke apply keys
+_sc = m.app.test_client()
+assert _sc.post("/api/login", json={"username":"applybot","password":"applybot123"}).status_code == 200
+_SH = {"X-CSRF-Token": _sc.get_cookie("okey_csrf").value}
+assert _sc.post("/api/users/applybot/apply-keys", json={}, headers=_SH).status_code == 403
+assert _sc.get("/api/apply-keys").status_code == 403
+assert _sc.delete(f"/api/apply-keys/{_kid}", headers=_SH).status_code == 403
+# admin list metadata has no hash/plaintext
+_lst = _ac.get("/api/apply-keys?username=applybot").get_json()
+assert _lst and "key_hash" not in _lst[0] and _kka not in json.dumps(_lst)
+# unknown secret in allowlist rejected; admin target must be sub
+assert _ac.post("/api/users/applybot/apply-keys", json={"allowed_secrets":"NOPE"}, headers=_AH).status_code == 400
+assert _ac.post("/api/users/kk/apply-keys", json={}, headers=_AH).status_code == 404
+assert _ac.post("/api/users/ghost/apply-keys", json={}, headers=_AH).status_code == 404
+assert _ac.post("/api/users/applybot/apply-keys", json={"expires_in_days":0}, headers=_AH).status_code == 400
+assert _ac.post("/api/users/applybot/apply-keys", json={"expires_in_days":True}, headers=_AH).status_code == 400
+# backup roundtrip includes apply_keys; tamper breaks MAC
+_r = _ac.get("/api/export"); assert _r.status_code == 200
+_bp = os.path.join(tmp, "apply-backup.db")
+open(_bp,"wb").write(_r.data)
+assert m._validate_backup(_bp)["secrets"] >= 1
+_bc = sqlite3.connect(_bp); _bc.execute("UPDATE apply_keys SET allowed_secrets='' WHERE id=?", (_kid,)); _bc.commit(); _bc.close()
+try:
+    m._validate_backup(_bp); assert False, "tampered apply_keys must fail MAC"
+except ValueError as e:
+    assert "signature" in str(e), e
+# revoke -> immediate 401
+assert _ac.delete(f"/api/apply-keys/{_kid}", headers=_AH).status_code == 200
+assert _ac.get("/api/apply/mine", headers=_KH).status_code == 401
+# delete sub revokes its apply keys
+_r = _ac.post("/api/users/applybot2/apply-keys", json={}, headers=_AH); _kka2 = _r.get_json()["apply_key"]
+assert _ac.get("/api/apply/mine", headers={"Authorization":f"Bearer {_kka2}"}).status_code == 200
+_r = _ac.delete("/api/users/applybot2", headers=_AH); assert _r.get_json()["revoked_apply_keys"] == 1, _r.data
+assert _ac.get("/api/apply/mine", headers={"Authorization":f"Bearer {_kka2}"}).status_code == 401
+# forged kka 401
+assert _ac.get("/api/apply/mine", headers={"Authorization":"Bearer kka_forged"}).status_code == 401
+# help + UI markers
+assert "/api/apply/tokens" in _ac.get("/api/help?lang=en").get_data(as_text=True)
+assert "/api/apply/tokens" in _ac.get("/api/help?lang=zh").get_data(as_text=True)
+_html_ak = _ac.get("/").get_data(as_text=True)
+assert "issueApply" in _html_ak and "applykey:'申请凭据'" in _html_ak and "apply_key_create:'发放申请凭据'" in _html_ak
+print("APPLY KEY TESTS PASSED")
+
+# ---- stage0: Retry-After + 429 handler + CSP frame-ancestors ----
+_ra_now = time.time()
+m.RL.clear()
+for _i in range(10): assert m.rate_ok("stage0-bucket", 10, 300)
+with m.app.test_request_context("/"):
+    assert not m.rate_ok("stage0-bucket", 10, 300)
+    _ra = getattr(m.g, "_retry_after", None)
+    assert _ra is not None and 290 <= _ra <= 300, _ra
+    _resp = m.err("too many attempts", 429)
+    assert _resp.status_code == 429 and _resp.headers.get("Retry-After") == str(_ra), dict(_resp.headers)
+    _resp2 = m.err("nope", 400)
+    assert _resp2.status_code == 400 and _resp2.headers.get("Retry-After") is None
+# 429 errorhandler: abort(429) 返回 JSON 且带 Retry-After(g 未设时无头)
+with m.app.test_request_context("/"):
+    m.g._retry_after = 7
+    _hresp = m.too_many(Exception("429"))
+    assert _hresp.status_code == 429 and _hresp.get_json() == {"error": "too many attempts"}, (_hresp.status_code, _hresp.data)
+    assert _hresp.headers.get("Retry-After") == "7", dict(_hresp.headers)
+_rc2 = m.app.test_client()
+_rr = _rc2.get("/healthz")
+assert _rr.status_code == 200 and _rr.headers.get("Content-Security-Policy", "").find("frame-ancestors 'none'") >= 0, _rr.headers.get("Content-Security-Policy")
+
+# --- Stage5: admin TOTP two-factor (enroll, half-state login, replay, recovery) ---
+_tc = m.app.test_client()
+_r = _tc.post("/api/login", json={"username": "kk", "password": "testpass123"})
+assert _r.status_code == 200 and not _r.get_json().get("need_2fa"), _r.data
+_csrf = _tc.get_cookie("okey_csrf").value
+assert _tc.get("/api/2fa/status", headers={"X-CSRF-Token": _csrf}).get_json()["enabled"] is False
+_r = _tc.post("/api/2fa/setup", json={}, headers={"X-CSRF-Token": _csrf})
+assert _r.status_code == 200, _r.data
+_t2 = _r.get_json(); _secret_b32 = _t2["secret"]
+assert len(_secret_b32) >= 26 and _t2["otpauth"].startswith("otpauth://totp/")
+import base64 as _b64mod
+_raw_secret = _b64mod.b32decode(_secret_b32 + "=" * (-len(_secret_b32) % 8))
+assert m._totp_match(_raw_secret, m._totp_code(_raw_secret, int(time.time()) // 30)) is not None
+_r = _tc.post("/api/2fa/enable", json={"code": "000000"}, headers={"X-CSRF-Token": _csrf})
+assert _r.status_code == 401, _r.data
+_good = m._totp_code(_raw_secret, int(time.time()) // 30)
+_r = _tc.post("/api/2fa/enable", json={"code": _good}, headers={"X-CSRF-Token": _csrf})
+assert _r.status_code == 200, _r.data
+_rec = _r.get_json()["recovery_codes"]
+assert len(_rec) == 10 and all(len(x) == 10 for x in _rec), _rec
+assert _tc.get("/api/me").get_json()["totp_enabled"] is True
+assert _tc.post("/api/logout", headers={"X-CSRF-Token": _tc.get_cookie("okey_csrf").value}).status_code == 200
+# password alone now yields only the half-state cookie (no session)
+_r = _tc.post("/api/login", json={"username": "kk", "password": "testpass123"})
+assert _r.status_code == 200 and _r.get_json().get("need_2fa") is True, _r.data
+assert _tc.get_cookie("okey_session") is None
+assert _tc.get("/api/me").get_json()["user"] is None
+assert _tc.get_cookie("okey_2fa_pending") is not None
+# wrong code rejected; correct code completes login; same step replay rejected
+assert _tc.post("/api/login/2fa", json={"code": "000000"}).status_code == 401
+# enable consumed the current step (anti-replay), so the first login
+# must use the next step code (still inside the +/-1 window)
+_now_code = m._totp_code(_raw_secret, int(time.time()) // 30 + 1)
+_r = _tc.post("/api/login/2fa", json={"code": _now_code})
+assert _r.status_code == 200, _r.data
+assert _tc.get("/api/me").get_json()["user"] == "kk"
+_csrf = _tc.get_cookie("okey_csrf").value
+assert _tc.post("/api/logout", headers={"X-CSRF-Token": _csrf}).status_code == 200
+_r = _tc.post("/api/login", json={"username": "kk", "password": "testpass123"})
+assert _r.get_json().get("need_2fa") is True
+assert _tc.post("/api/login/2fa", json={"code": _now_code}).status_code == 401  # replay
+# recovery code works once, then is dead
+_r = _tc.post("/api/login/2fa", json={"code": _rec[0]})
+assert _r.status_code == 200, _r.data
+_csrf = _tc.get_cookie("okey_csrf").value
+assert _tc.post("/api/logout", headers={"X-CSRF-Token": _csrf}).status_code == 200
+_tc.post("/api/login", json={"username": "kk", "password": "testpass123"})
+assert _tc.post("/api/login/2fa", json={"code": _rec[0]}).status_code == 401
+# sub-account login unaffected by admin 2FA (regression)
+_c2 = m.app.test_client()
+_r = _c2.post("/api/login", json={"username": "kk", "password": "testpass123"})
+assert _r.get_json().get("need_2fa") is True
+# earlier logins consumed their steps; wait until the current
+# step is past last_used_step, then use its code (anti-replay safe)
+while int(time.time()) // 30 <= m._totp_row("kk")["last_used_step"]:
+    time.sleep(0.2)
+_nxt = m._totp_code(_raw_secret, int(time.time()) // 30)
+_r = _c2.post("/api/login/2fa", json={"code": _nxt})
+assert _r.status_code == 200, _r.data
+print("STAGE5 TOTP TESTS PASSED")
+
+print("STAGE0 RETRY-AFTER/CSP TESTS PASSED")
 print("ALL TESTS PASSED")

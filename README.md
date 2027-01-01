@@ -16,9 +16,12 @@ default per secret. Bilingual UI following browser language. Multi-arch arm64/x8
 mkdir -p data secrets && sudo chown -R 10001:10001 data secrets && chmod 700 data secrets
 # 容器以 UID 10001 运行：bind mount 目录属主必须是 10001，否则容器无权写入
 # (container runs as UID 10001; bind-mounted dirs must be owned by 10001)
-docker compose up -d --build
+docker compose pull && docker compose up -d
 # 打开 http://<your-server-ip>:8210
 ```
+
+镜像：`ghcr.io/keikeikei1/okey`（首版仅 arm64，版本 tag `vX.Y.Z` 与镜像 tag 一致；无预构建镜像时可取消 compose 中 `build:` 注释本地构建）。
+
 首次部署没有默认账号：第一次打开显示「创建管理员」页，自己设用户名和密码
 （至少 8 位），创建后自动登录；之后只显示登录页，注册接口关闭。
 谁先注册谁就是管理员，所以部署后请马上打开注册，不要把未注册的实例
@@ -51,6 +54,45 @@ Proxy responses default to a 32 MiB decompressed-byte cap and a 120-second
 total duration (`MAX_PROXY_RESPONSE_BYTES`, `MAX_PROXY_DURATION_SECONDS`);
 exceeding either aborts the stream and releases its concurrency slot.
 Secret values are capped at 16 KiB (`MAX_SECRET_VALUE_BYTES`).
+
+### 首次引导界面 / First-run screens
+
+创建管理员页（Setup）:
+
+![创建管理员（中文）](docs/zh-01-setup.png)
+![Create admin (English)](docs/en-01-setup.png)
+
+主密钥一次性弹窗（密钥行已遮盖，实际内容只显示一次）:
+
+![主密钥弹窗（中文）](docs/zh-02-masterkey.png)
+![Master key dialog (English)](docs/en-02-masterkey.png)
+
+登录后的密钥列表:
+
+![密钥列表（中文）](docs/zh-03-keys.png)
+![Key list (English)](docs/en-03-keys.png)
+
+## 可选 HTTPS：Caddy 反向代理模板 / Optional HTTPS via Caddy (template only)
+
+Okey 本体只监听明文 HTTP（容器内 8210）。如需 HTTPS，请在前面加一层
+反向代理终结 TLS，下面是 Caddy 示例（仅模板，请把占位符换成你自己的）：
+Okey itself serves plain HTTP on 8210 inside the container. To expose
+HTTPS, terminate TLS at a reverse proxy in front of it. Caddy example
+(template only — replace the placeholders with your own values):
+
+```caddyfile
+<your-domain> {
+    reverse_proxy 127.0.0.1:8210
+}
+```
+
+要点 / Notes:
+
+- 仅当域名已解析到这台服务器、且 80/443 未被其他服务占用时适用；
+  若 443 已被占用（如 Tailscale Serve），请改用其端口或先释放端口。
+- 回源仍是本机明文 8210，不要把容器端口直接绑到公网网卡。
+- 公开模板不含任何真实域名或 IP；生产实例保持仅绑 LAN + 尾网明文，
+  不套用本模板。
 
 ## 代理调用 / Proxy call
 ```bash
@@ -139,7 +181,7 @@ Stopping the container keeps the bind-mounted database and master key. Permanent
   本地解析若返回 fake-ip 等非全局地址会被拒绝。
   每个 HTTPS 域名使用独立的连接池（按主机名隔离），不同域名解析到同一 IP
   也不会共用 TLS 连接，避免跳过另一域名的证书/SNI 校验。
-- tokenless / Gatehouse 设计: 写只不可读（界面只显示末4位）、域名白名单、响应打码（原文、URL 编码大小写、quote_plus、JSON 转义形式与响应头）、审计失败关闭（审计写失败拒绝代理/取用/导出/登录；增删改密钥、建/吊销/审批令牌、改密码、建/删分账号与审计同事务，审计写失败整笔回滚返回 503，不留无审计的变更）。打码是防误回显的纵深防御：Base64、十六进制、分段拼接等变体无法靠字符串打码完全防住，不保证恶意上游无法编码泄露；真正边界是域名白名单和不调用不可信上游。
+- tokenless / Gatehouse 设计: 写只不可读（界面只显示末4位）、域名白名单、响应打码（原文、URL 编码大小写、quote_plus、JSON 转义形式与响应头）、审计失败关闭（审计写失败拒绝代理/取用/导出/登录；初始化创建管理员、登出、增删改密钥、建/吊销/审批令牌、改密码、建/删分账号与审计同事务，审计写失败整笔回滚返回 503，不留无审计的变更）。打码是防误回显的纵深防御：Base64、十六进制、分段拼接等变体无法靠字符串打码完全防住，不保证恶意上游无法编码泄露；真正边界是域名白名单和不调用不可信上游。
 - NIST SP 800-57: 密钥用途分离（HKDF 派生加密/会话子密钥）、主密钥约1年轮换建议、AES-256 强度、生命周期（生成/使用/吊销/销毁）。
 - 令牌 256-bit 随机、只存 SHA-256 哈希；AES-256-GCM 每条独立 nonce、AAD 绑定键名（旧项目数据保留原 AAD 迁移）；
   审计日志使用长度前缀字段编码的哈希链（兼容验证旧版分隔符链）；SQL 参数化；XSS 转义；CSP 等安全头；请求体与代理响应体/时长上限。
@@ -176,6 +218,24 @@ AI 调用：`GET /api/help` 纯文本全流程说明（登录→建令牌→等�
 - 备份：预导入回滚快照只保留最近 5 份；备份尾字节严格校验；短密钥跳过脱敏避免误伤；示例命令引号转义修复。
 - 安全：登录限流与安全告警（同 IP 登录失败、无效令牌请求）、移除密钥末 4 位指纹展示、请求头去重。
 - 界面：手机端紧凑条目、原地展开、排序切换、长按不弹系统菜单；键名/值列不换行、域名可断行、窄屏隐藏注入方式列；确认弹窗统一、待审角标、表头排序、favicon。
+
+## 申请凭据 kka_ / Apply keys
+主账号在分账号弹窗给分账号发放申请凭据（`kka_`，只显示一次，库里只存
+sha256 哈希，默认 90 天到期，可设 `allowed_secrets` 白名单）。代理用
+`POST /api/apply/tokens`（Bearer kka_，不收 cookie）提交令牌申请，
+`allowed_methods` 与 `allowed_paths` 必填，申请出的令牌仍是 pending，
+主账号批准后才生效；`GET /api/apply/mine` 查自己申请状态。kka_ 不能
+代理调用、取密钥明文、批准或管理任何东西（401），泄露最坏只能塞待
+审批申请（限速 10 次/5 分钟、ntfy 通知、随时吊销）。删分账号连带
+吊销其申请凭据；备份包含 apply_keys（仅哈希），旧备份无此表可导入，
+恢复后凭据为空需重发，导入时非当前分账号的凭据自动吊销防复活。
+Admins issue apply keys (`kka_`, shown once, sha256 at rest, 90-day
+default, optional `allowed_secrets` allowlist) in the sub-account
+dialog. Agents apply via `POST /api/apply/tokens` (Bearer kka_, no
+cookie; methods+paths mandatory; result stays pending until approved)
+and poll `GET /api/apply/mine`. A kka_ can never proxy, fetch, approve
+or manage (401). Deleting a sub-account revokes its apply keys; backups
+include apply_keys hashes, pre-kka backups import with none.
 
 ## 反馈 / Feedback
 - 首选 GitHub Issues：https://github.com/keikeikei1/Okey/issues （报 bug、提建议请附版本、部署方式和复现步骤，不要贴密钥或令牌）
