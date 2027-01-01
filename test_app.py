@@ -2404,6 +2404,32 @@ _m1_eb = _m1_exp(_m1_tid3); _left = max(0, int((_m1_eb - time.time()) // 86400))
 assert _fc.patch(f"/api/tokens/{_m1_tid3}", json={"expires_in_days": min(3650, _left + 30)}, headers=_FH).status_code == 200
 assert _m1_exp(_m1_tid3) > _m1_eb
 print("M1 SHORTEN-CONFIRM TESTS PASSED")
+# ---- M3: #t2dlg joins the shared dialog style group (was inline-only width) ----
+_m3_html = c.get("/").data.decode()
+assert "dialog#t2dlg{border:1px solid var(--border)" in _m3_html
+assert "dialog#t2dlg::backdrop{" in _m3_html
+assert "dialog#t2dlg h3{font-size:17px" in _m3_html
+assert "dialog#t2dlg{width:min(420px,calc(100vw - 32px))}" in _m3_html
+assert "dialog#cfdlg,dialog#t2dlg{padding:26px 22px" in _m3_html
+assert 'style="width:min(92vw,420px);max-width:420px"' not in _m3_html
+assert 'id="pwdlg2fa"' in _m3_html and "openTotpFromPw()" in _m3_html
+assert "function t2Open" in _m3_html and "function t2Close" in _m3_html
+print("M3 T2DLG STYLE TESTS PASSED")
+# ---- COPYFIX: clipboard fallback really copies; failure must not mark copied ----
+_cf_html = c.get("/").data.decode()
+_cf_seg = _cf_html[_cf_html.index("function copyLegacy"):_cf_html.index("function toggleTok")]
+assert "a.focus()" in _cf_seg and "a.select()" in _cf_seg and "setSelectionRange(0,a.value.length)" in _cf_seg
+assert "document.execCommand('copy')" in _cf_seg
+assert "showPopover()" in _cf_seg and "hidePopover()" in _cf_seg
+assert "return !!(ok&&_selOk)" in _cf_seg
+assert "copyfail:'" in _cf_html
+assert "navigator.clipboard&&navigator.clipboard.writeText" in _cf_html
+assert "if(!t){toast(I[lang].copyfail);return}" in _cf_html
+assert "newTok[k].copied=true" in _cf_html
+assert _cf_html.index("prompt(I[lang].copyfail,t)") < _cf_html.index("newTok[k].copied=true")
+assert _cf_html.index("newTok[k].copied=true") < _cf_html.index("toast(I[lang].copied)")
+assert "prompt(I[lang].copy,t)" not in _cf_html
+print("COPYFIX FALLBACK TESTS PASSED")
 print("FINAL ROUND TESTS PASSED")
 print("APPLY LOADFAIL TESTS PASSED")
 print("EXPIRY-UI CONFIRM TESTS PASSED")
