@@ -57,13 +57,6 @@ assert "master_key" not in r.get_json()  # never shown again
 assert m.SESSION_TTL == 3*3600
 set_cookies = r.headers.getlist("Set-Cookie")
 assert len(set_cookies) == 2 and all("Max-Age=10800" in h for h in set_cookies), set_cookies
-# HTTPS-aware cookies: Secure only behind a TLS-terminating proxy
-# (X-Forwarded-Proto: https); direct plain-HTTP LAN/tailnet login stays usable.
-assert all("Secure" not in h for h in set_cookies), set_cookies
-_cs = m.app.test_client()
-_rhttps = _cs.post("/api/login", json={"username":"kk","password":"testpass123"}, headers={"X-Forwarded-Proto":"https"})
-assert _rhttps.status_code == 200, _rhttps.data
-assert len(_rhttps.headers.getlist("Set-Cookie")) == 2 and all("Secure" in h for h in _rhttps.headers.getlist("Set-Cookie")), _rhttps.headers.getlist("Set-Cookie")
 session_exp = int(c.get_cookie("okey_session").value.rsplit(".", 3)[2])
 assert abs(session_exp - (int(time.time()) + 3*3600)) <= 2, session_exp
 csrf = c.get_cookie("okey_csrf").value
@@ -2655,7 +2648,5 @@ assert "checkUpdate()" in _show_seg and "isAdmin()" in _upd_html[_upd_html.index
 _hupd_zh = c.get("/api/help?lang=zh").data.decode(); _hupd_en = c.get("/api/help?lang=en").data.decode()
 assert "UPDATE_CHECK_URL" in _hupd_zh and "更新提醒" in _hupd_zh and "当前版本：1.0.0" in _hupd_zh, _hupd_zh[:400]
 assert "UPDATE_CHECK_URL" in _hupd_en and "Current version: 1.0.0" in _hupd_en, _hupd_en[:400]
-assert "Public HTTPS" in _hupd_en and "X-Forwarded-Proto: https" in _hupd_en and "__OKEY_PUBLIC_URL__" not in _hupd_en
-assert "公网 HTTPS" in _hupd_zh and "X-Forwarded-Proto: https" in _hupd_zh and "__OKEY_PUBLIC_URL__" not in _hupd_zh
 print("UPD REMIND TESTS PASSED")
 print("ALL TESTS PASSED")
