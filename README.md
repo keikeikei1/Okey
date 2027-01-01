@@ -179,6 +179,6 @@ AI 调用：`GET /api/help` 纯文本全流程说明（登录→建令牌→等�
 
 ## 反馈 / Feedback
 - 首选 GitHub Issues：https://github.com/keikeikei1/Okey/issues （报 bug、提建议请附版本、部署方式和复现步骤，不要贴密钥或令牌）
-- 备选邮箱：feedback@126777.xyz（不方便用 GitHub 时发这里，同样不要发密钥或令牌）
+- 备选邮箱：wmbxyt@126777.xyz（不方便用 GitHub 时发这里，同样不要发密钥或令牌）
 
-Prefer GitHub Issues: https://github.com/keikeikei1/Okey/issues (include version, deployment method and reproduction steps; never paste secrets or tokens). Alternative email: feedback@126777.xyz.
+Prefer GitHub Issues: https://github.com/keikeikei1/Okey/issues (include version, deployment method and reproduction steps; never paste secrets or tokens). Alternative email: wmbxyt@126777.xyz.
