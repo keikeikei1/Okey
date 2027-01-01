@@ -1131,8 +1131,8 @@ assert _r.returncode == 0 and "SETUP-IMPORT-AUDIT-FAIL-OK" in _r.stdout, (_r.std
 _src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py")).read()
 assert 'threads=int(os.environ.get("THREADS","32"))' in _src
 _compose = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "compose.yaml")).read()
-# Public compose ships an empty UPSTREAM_PROXY default (proxy OFF);
-# the app treats "" as no proxy (UPSTREAM_PROXY or None).
+# ${VAR-default} (no colon): an explicitly empty UPSTREAM_PROXY turns the
+# upstream proxy OFF instead of falling back to the default
 assert "${UPSTREAM_PROXY-}" in _compose and "${UPSTREAM_PROXY:-" not in _compose
 # dialogs live outside #mainview: opening pw/users from the log view used
 # to render 0x0 inside the hidden main view (page looked frozen)
@@ -2368,6 +2368,42 @@ assert _r.get_json().get("need_2fa") is True
 while int(time.time()) // 30 <= m._totp_row("kk")["last_used_step"]:
     time.sleep(0.2)
 assert _lc2.post("/api/login/2fa", json={"code": m._totp_code(_new_raw, int(time.time()) // 30)}).status_code == 200
+
+# ---- M1: shortening expiry requires confirmation (frontend cfAsk + backend gate) ----
+_FH = {"X-CSRF-Token": _fc.get_cookie("okey_csrf").value}
+_m1_html = c.get("/").data.decode()
+assert "cfshorten" in _m1_html and "confirm_shorten" in _m1_html
+_m1_seg = _m1_html[_m1_html.index("async function saveTok"):_m1_html.index("async function renewTok")]
+assert "if(!await cfAsk(_msg" in _m1_seg and "{b.disabled=false;return}" in _m1_seg
+assert _m1_seg.index("cfAsk(_msg") < _m1_seg.index("api('PATCH'")
+assert "confirm(" not in _m1_seg
+def _m1_exp(_tid):
+    _cc = m.db(); _v = _cc.execute("SELECT expires_at FROM tokens WHERE id=?", (_tid,)).fetchone()[0]; _cc.close(); return _v
+def _m1_mk(_days, _name):
+    _r = _fc.post(f"/api/secrets/{_fsid2}/tokens", json={"name": _name, "expires_in_days": _days}, headers=_FH)
+    assert _r.status_code == 200, _r.data
+    return _r.get_json()["token_id"]
+_m1_tid = _m1_mk(300, "m1long")
+_m1_e0 = _m1_exp(_m1_tid)
+_r = _fc.patch(f"/api/tokens/{_m1_tid}", json={"expires_in_days": 7}, headers=_FH)
+assert _r.status_code == 400 and _m1_exp(_m1_tid) == _m1_e0, (_r.status_code, _r.data)
+_r = _fc.patch(f"/api/tokens/{_m1_tid}", json={"expires_in_days": 7, "confirm_shorten": True}, headers=_FH)
+assert _r.status_code == 200, _r.data
+_m1_e1 = _m1_exp(_m1_tid); assert _m1_e1 is not None and _m1_e1 < _m1_e0 - 100 * 86400
+_cc = m.db(); _dets = [x[0] for x in _cc.execute("SELECT detail FROM audit WHERE action='token_update'").fetchall()]; _cc.close()
+assert any(f"expiry {_m1_e0}->{_m1_e1}" in (d or "") and "shortened" in (d or "") for d in _dets), _dets
+_m1_tid2 = _m1_mk(7, "m1short")
+assert _fc.patch(f"/api/tokens/{_m1_tid2}", json={"expires_in_days": 90}, headers=_FH).status_code == 200
+assert _fc.patch(f"/api/tokens/{_m1_tid2}", json={"expires_in_days": 0}, headers=_FH).status_code == 200
+assert _m1_exp(_m1_tid2) is None
+assert _fc.patch(f"/api/tokens/{_m1_tid2}", json={"expires_in_days": 30}, headers=_FH).status_code == 400
+assert _m1_exp(_m1_tid2) is None
+assert _fc.patch(f"/api/tokens/{_m1_tid2}", json={"expires_in_days": 30, "confirm_shorten": True}, headers=_FH).status_code == 200
+_m1_tid3 = _m1_mk(10, "m1renew")
+_m1_eb = _m1_exp(_m1_tid3); _left = max(0, int((_m1_eb - time.time()) // 86400))
+assert _fc.patch(f"/api/tokens/{_m1_tid3}", json={"expires_in_days": min(3650, _left + 30)}, headers=_FH).status_code == 200
+assert _m1_exp(_m1_tid3) > _m1_eb
+print("M1 SHORTEN-CONFIRM TESTS PASSED")
 print("FINAL ROUND TESTS PASSED")
 print("APPLY LOADFAIL TESTS PASSED")
 print("EXPIRY-UI CONFIRM TESTS PASSED")
