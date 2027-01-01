@@ -2543,7 +2543,8 @@ print("HELP BILINGUAL ADDRESS TESTS PASSED")
 # ---- UPD: n8 update reminder (admin-only, default off = no outbound request) ----
 assert m.APP_VERSION == "1.0.0"
 assert m.UPDATE_CHECK_INTERVAL_SECONDS >= 86400
-assert m._parse_version("v1.2.3") == (1, 2, 3) and m._parse_version("1.2") == (1, 2, 0)
+assert m._parse_version("v1.2.3") == (1, 2, 3) and m._parse_version("V1.2.3") == (1, 2, 3)
+assert m._parse_version("1.2") is None and m._parse_version("vv1.2.3") is None and m._parse_version("v1.2.3.4") is None
 assert m._parse_version("abc") is None and m._parse_version("") is None and m._parse_version("1.2.3.4") is None
 _ac = m.app.test_client()
 _r = _ac.post("/api/login", json={"username": "kk", "password": "testpass123"})
@@ -2581,11 +2582,52 @@ try:
     assert _j["enabled"] is True and _j["update_available"] is True and _j["latest"] == "9.9.9", _j
     assert len(_upd_calls) == 1
     _j = _ac.get("/api/update-check").get_json(); assert _j["update_available"] is True and len(_upd_calls) == 1
+    # Concurrency: 8 parallel checks share exactly ONE outbound request
+    # and all see the same result (single-flight regression: the lock must
+    # not be released before httpx.get).
+    _upd_reset("https://example.test/latest.json")
+    _barrier = threading.Barrier(8)
+    def _upd_slow(url, **kw):
+        _upd_calls.append(url); time.sleep(0.3); return _UpdResp(200, {"tag_name": "v9.9.9"})
+    m.httpx.get = _upd_slow
+    _results = []
+    def _upd_worker():
+        _barrier.wait(timeout=10)
+        _results.append(_ac.get("/api/update-check").get_json())
+    _threads = [threading.Thread(target=_upd_worker) for _ in range(8)]
+    for _t in _threads: _t.start()
+    for _t in _threads: _t.join(timeout=20)
+    assert len(_upd_calls) == 1, _upd_calls
+    assert len(_results) == 8 and all(r["update_available"] is True and r["latest"] == "9.9.9" for r in _results), _results
+    # Still inside the 24h window: no second outbound request.
+    assert _ac.get("/api/update-check").get_json()["update_available"] is True and len(_upd_calls) == 1
+    # Past the window: exactly one more check is allowed.
+    m._update_cache["checked_at"] -= m.UPDATE_CHECK_INTERVAL_SECONDS + 1
+    m.httpx.get = _upd_fake({"tag_name": "v9.9.9"})
+    assert _ac.get("/api/update-check").get_json()["update_available"] is True and len(_upd_calls) == 2
+    # Failing source under concurrency: exactly one attempt, silent for all.
+    _upd_reset("https://example.test/latest.json")
+    _fail_calls = []
+    def _upd_fail(url, **kw):
+        _fail_calls.append(url); time.sleep(0.2); raise RuntimeError("no outbound network")
+    m.httpx.get = _upd_fail
+    _results.clear()
+    def _upd_worker2():
+        _barrier.wait(timeout=10)
+        _r = _ac.get("/api/update-check"); _results.append((_r.status_code, _r.get_json()["update_available"]))
+    _threads = [threading.Thread(target=_upd_worker2) for _ in range(8)]
+    for _t in _threads: _t.start()
+    for _t in _threads: _t.join(timeout=20)
+    assert len(_fail_calls) == 1, _fail_calls
+    assert len(_results) == 8 and all(s == 200 and ok is False for s, ok in _results), _results
     _upd_reset("https://example.test/latest.json")
     m.httpx.get = _upd_fake({"tag_name": "v0.9.0"})
     assert _ac.get("/api/update-check").get_json()["update_available"] is False
     _upd_reset("https://example.test/latest.json")
     m.httpx.get = _upd_fake({"version": "1.0.0"})
+    assert _ac.get("/api/update-check").get_json()["update_available"] is False
+    _upd_reset("https://example.test/latest.json")
+    m.httpx.get = _upd_fake({"tag_name": "v1.2"})
     assert _ac.get("/api/update-check").get_json()["update_available"] is False
     _upd_reset("https://example.test/latest.json")
     def _upd_boom(url, **kw): raise RuntimeError("no outbound network")

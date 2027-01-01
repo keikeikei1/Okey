@@ -49,6 +49,12 @@ DUMMY_HASH = ph.hash("dummy-password-for-timing")
 MAX_PW_LEN = 256
 SESSION_COOKIE = "okey_session"
 CSRF_COOKIE = "okey_csrf"
+def _cookie_secure():
+    # True only behind an HTTPS-terminating proxy (Cloudflare Tunnel sets
+    # X-Forwarded-Proto: https). LAN/tailnet plain-HTTP direct access keeps
+    # working: Secure is set only when the browser-facing scheme is HTTPS.
+    try: return request.headers.get("X-Forwarded-Proto", "").strip().lower() == "https"
+    except Exception: return False
 def _utf8_ok(s):
     """Reject lone surrogates / non-UTF8 text that later crashes SQLite/UTF-8 binding."""
     try:
@@ -858,8 +864,8 @@ def auth_response(username, extra=None, ver=None):
     body = {"ok": True, "user": username}
     if extra: body.update(extra)
     resp = make_response(jsonify(body))
-    resp.set_cookie(SESSION_COOKIE, sign_session(username, ver), httponly=True, samesite="Strict", max_age=SESSION_TTL, path="/")
-    resp.set_cookie(CSRF_COOKIE, pysecrets.token_urlsafe(24), httponly=False, samesite="Strict", max_age=SESSION_TTL, path="/")
+    resp.set_cookie(SESSION_COOKIE, sign_session(username, ver), httponly=True, samesite="Strict", max_age=SESSION_TTL, path="/", secure=_cookie_secure())
+    resp.set_cookie(CSRF_COOKIE, pysecrets.token_urlsafe(24), httponly=False, samesite="Strict", max_age=SESSION_TTL, path="/", secure=_cookie_secure())
     return resp
 
 @app.route("/api/setup", methods=["POST"])
@@ -982,7 +988,7 @@ def login():
     if user_role(username) == "admin" and _totp_enabled(username):
         resp = make_response(jsonify({"ok": True, "need_2fa": True, "user": username}))
         resp.set_cookie(TOTP_COOKIE, _sign_pending(username, row["session_version"]),
-                        httponly=True, samesite="Strict", max_age=TOTP_PENDING_TTL, path="/")
+                        httponly=True, samesite="Strict", max_age=TOTP_PENDING_TTL, path="/", secure=_cookie_secure())
         return resp
     # Sign with the version captured before verify: if the password was
     # changed (version bumped) while verifying, this session is born
@@ -1008,44 +1014,51 @@ def logout():
 
 
 def _parse_version(s):
-    if not s: return None
-    t = str(s).strip().lstrip("vV")
+    # Strict vX.Y.Z only (at most one leading v/V): "1.2", "vv1.2.3",
+    # "1.2.3.4" and non-numeric input are rejected, never coerced.
+    if not isinstance(s, str): return None
+    t = s.strip()
+    if t[:1] in ("v", "V"): t = t[1:]
     parts = t.split(".")
-    if not (1 <= len(parts) <= 3): return None
-    try: nums = [int(p) for p in parts]
-    except ValueError: return None
-    if any(n < 0 for n in nums): return None
-    return tuple(nums + [0] * (3 - len(nums)))
+    if len(parts) != 3: return None
+    if any(re.fullmatch(r"[0-9]+", p) is None for p in parts): return None
+    return tuple(int(p) for p in parts)
 
 _update_cache = {"checked_at": 0, "latest": None}
 _update_lock = threading.Lock()
 
 def _fetch_latest_version():
-    # Disabled (empty URL): returns (None, 0) and sends NO request. Failures are
-    # silent by design (n8): keep last known value, never raise to the caller.
+    # Single-flight: _update_lock is held for the WHOLE check (cache
+    # re-check, timestamp reservation and the outbound request), so
+    # concurrent callers wait and then read the same cached result --
+    # at most one outbound request per UPDATE_CHECK_INTERVAL_SECONDS.
+    # The timestamp is reserved BEFORE the request, so failures also
+    # count as this window's one check (silent, no retry storm).
+    # Cache is in-memory only: a restart forgets it (accepted; this
+    # endpoint is admin-only and read-only). Failures never raise.
     url = (UPDATE_CHECK_URL or "").strip()
     if not url: return None, 0
-    now = time.time()
     with _update_lock:
+        now = time.time()
         if _update_cache["checked_at"] and now - _update_cache["checked_at"] < UPDATE_CHECK_INTERVAL_SECONDS:
             return _update_cache["latest"], _update_cache["checked_at"]
-    latest = _update_cache["latest"]
-    try:
-        resp = httpx.get(url, timeout=3.0, proxy=UPSTREAM_PROXY or None, trust_env=False,
-                         follow_redirects=True,
-                         headers={"Accept": "application/vnd.github+json", "User-Agent": "Okey-update-check"})
-        if resp.status_code == 200:
-            data = resp.json()
-            val = None
-            if isinstance(data, dict): val = data.get("tag_name") or data.get("version") or data.get("latest")
-            elif isinstance(data, str): val = data
-            pv = _parse_version(val) if val else None
-            if pv: latest = ".".join(str(x) for x in pv)
-    except Exception:
-        pass
-    with _update_lock:
-        _update_cache["checked_at"] = now; _update_cache["latest"] = latest
-    return latest, now
+        _update_cache["checked_at"] = now  # reserve this window's one check
+        latest = _update_cache["latest"]
+        try:
+            resp = httpx.get(url, timeout=3.0, proxy=UPSTREAM_PROXY or None, trust_env=False,
+                             follow_redirects=True,
+                             headers={"Accept": "application/vnd.github+json", "User-Agent": "Okey-update-check"})
+            if resp.status_code == 200:
+                data = resp.json()
+                val = None
+                if isinstance(data, dict): val = data.get("tag_name") or data.get("version") or data.get("latest")
+                elif isinstance(data, str): val = data
+                pv = _parse_version(val) if val else None
+                if pv: latest = ".".join(str(x) for x in pv)
+        except Exception:
+            pass
+        _update_cache["latest"] = latest
+        return latest, now
 
 @app.route("/api/update-check")
 def update_check():
@@ -1274,9 +1287,9 @@ def totp_enable():
     resp = make_response(jsonify({"ok": True, "recovery_codes": codes}))
     # the enrolling browser gets a fresh session under the new version
     resp.set_cookie(SESSION_COOKIE, sign_session(u), httponly=True, samesite="Strict",
-                    max_age=SESSION_TTL, path="/")
+                    max_age=SESSION_TTL, path="/", secure=_cookie_secure())
     resp.set_cookie(CSRF_COOKIE, pysecrets.token_urlsafe(24), httponly=False,
-                    samesite="Strict", max_age=SESSION_TTL, path="/")
+                    samesite="Strict", max_age=SESSION_TTL, path="/", secure=_cookie_secure())
     return resp
 
 @app.route("/api/2fa/disable", methods=["POST"])
@@ -1350,9 +1363,9 @@ def totp_disable():
     rate_unrecord(rl_key, reservation)
     resp = make_response(jsonify({"ok": True, "recovery_codes": codes}))
     resp.set_cookie(SESSION_COOKIE, sign_session(u), httponly=True, samesite="Strict",
-                    max_age=SESSION_TTL, path="/")
+                    max_age=SESSION_TTL, path="/", secure=_cookie_secure())
     resp.set_cookie(CSRF_COOKIE, pysecrets.token_urlsafe(24), httponly=False,
-                    samesite="Strict", max_age=SESSION_TTL, path="/")
+                    samesite="Strict", max_age=SESSION_TTL, path="/", secure=_cookie_secure())
     return resp
 
 @app.route("/api/password", methods=["POST"])
