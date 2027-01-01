@@ -16,12 +16,12 @@ default per secret. Bilingual UI following browser language. Multi-arch arm64/x8
 mkdir -p data secrets && sudo chown -R 10001:10001 data secrets && chmod 700 data secrets
 # 容器以 UID 10001 运行：bind mount 目录属主必须是 10001，否则容器无权写入
 # (container runs as UID 10001; bind-mounted dirs must be owned by 10001)
-docker compose pull && docker compose up -d
-# 打开 http://<your-server-ip>:8210
+docker compose up -d
+# 默认拉取 ghcr.io/keikeikei1/okey:latest（arm64/x86_64 双架构）；
+# 想本地构建：把 compose.yaml 里 image 行换成 build: . 再 docker compose up -d --build
+# 打开 http://127.0.0.1:8210（compose 默认只绑本机 127.0.0.1:8210；
+# 局域网/尾网访问请把 ports 改成你的局域网或尾网 IP，不要直接绑 0.0.0.0 上公网）
 ```
-
-镜像：`ghcr.io/keikeikei1/okey`（首版仅 arm64，版本 tag `vX.Y.Z` 与镜像 tag 一致；无预构建镜像时可取消 compose 中 `build:` 注释本地构建）。
-
 首次部署没有默认账号：第一次打开显示「创建管理员」页，自己设用户名和密码
 （至少 8 位），创建后自动登录；之后只显示登录页，注册接口关闭。
 谁先注册谁就是管理员，所以部署后请马上打开注册，不要把未注册的实例
@@ -45,7 +45,7 @@ or upload the .key file (raw 32 bytes or 64-char hex text) on the
 create-admin page: it replaces the auto-generated key and is
 never echoed back; leave it empty to auto-generate.
 上游代理 UPSTREAM_PROXY 环境变量配置，可设空关闭（compose 里 `.env` 写
-`UPSTREAM_PROXY=` 即直连；compose 默认直连，需要时在 `.env` 设置代理地址）。服务 32 线程
+`UPSTREAM_PROXY=` 即直连；不写则用 compose 默认代理）。服务 32 线程
 （`THREADS` 可调），单令牌代理并发上限 8（`TOKEN_CONCURRENCY` 可调），
 慢调用不会卡死界面与健康检查。代理响应默认最多 32 MiB（按解压后字节计），
 总时长最多 120 秒，可用 `MAX_PROXY_RESPONSE_BYTES` 与
@@ -55,54 +55,15 @@ total duration (`MAX_PROXY_RESPONSE_BYTES`, `MAX_PROXY_DURATION_SECONDS`);
 exceeding either aborts the stream and releases its concurrency slot.
 Secret values are capped at 16 KiB (`MAX_SECRET_VALUE_BYTES`).
 
-### 首次引导界面 / First-run screens
-
-创建管理员页（Setup）:
-
-![创建管理员（中文）](docs/zh-01-setup.png)
-![Create admin (English)](docs/en-01-setup.png)
-
-主密钥一次性弹窗（密钥行已遮盖，实际内容只显示一次）:
-
-![主密钥弹窗（中文）](docs/zh-02-masterkey.png)
-![Master key dialog (English)](docs/en-02-masterkey.png)
-
-登录后的密钥列表:
-
-![密钥列表（中文）](docs/zh-03-keys.png)
-![Key list (English)](docs/en-03-keys.png)
-
-## 可选 HTTPS：Caddy 反向代理模板 / Optional HTTPS via Caddy (template only)
-
-Okey 本体只监听明文 HTTP（容器内 8210）。如需 HTTPS，请在前面加一层
-反向代理终结 TLS，下面是 Caddy 示例（仅模板，请把占位符换成你自己的）：
-Okey itself serves plain HTTP on 8210 inside the container. To expose
-HTTPS, terminate TLS at a reverse proxy in front of it. Caddy example
-(template only — replace the placeholders with your own values):
-
-```caddyfile
-<your-domain> {
-    reverse_proxy 127.0.0.1:8210
-}
-```
-
-要点 / Notes:
-
-- 仅当域名已解析到这台服务器、且 80/443 未被其他服务占用时适用；
-  若 443 已被占用（如 Tailscale Serve），请改用其端口或先释放端口。
-- 回源仍是本机明文 8210，不要把容器端口直接绑到公网网卡。
-- 公开模板不含任何真实域名或 IP；生产实例保持仅绑 LAN + 尾网明文，
-  不套用本模板。
-
 ## 代理调用 / Proxy call
 ```bash
-curl -X POST http://<your-server-ip>:8210/v1/proxy \
+curl -X POST http://<你的主机>:8210/v1/proxy \
   -H "Authorization: Bearer <token>" -H 'Content-Type: application/json' \
   -d '{"secret":"API_KEY","url":"https://api.example.com/v1/x","method":"POST","body":{"a":1}}'
 ```
 
 ## 令牌管理 / Tokens
-- 建令牌可填用途（`name`）、有效期（`expires_in_days` 1–3650，不填永不过期）、允许方法（`allowed_methods`）和允许路径前缀（`allowed_paths`，逗号分隔）。
+- 建令牌可填用途（`name`）、有效期（`expires_in_days` 1–3650，不填默认 90 天，显式 `null` 永不过期；已有令牌不受影响）、允许方法（`allowed_methods`）和允许路径前缀（`allowed_paths`，逗号分隔）。
 - 过期令牌自动 401；受限令牌只能代理调用，`GET /v1/secrets` 明文取用返回 403；设置 `allowed_paths` 时按 URL 规范化后的路径匹配，百分号编码路径一律拒绝。
 - 界面显示每条令牌的申请人（`created_by`）、用途、状态、创建/到期时间、最近使用时间与 IP、调用次数（含成功 `ok_calls`/失败 `fail_calls`）、限制；支持编辑（`PATCH /api/tokens/<id>` 改用途/到期/限制，其中到期和限制仅管理员可改）、续期 30 天、吊销、彻底删除（`DELETE /api/tokens/<id>/purge`，仅限已吊销/已拒绝/已过期，审计保留），管理员可一键「清理失效令牌」（`POST /api/tokens/purge-expired`）。
 - 界面搜索支持键名、令牌用途、申请人；快到期（≤7 天）的令牌高亮显示剩余天数；审计日志支持操作人/动作/起止日期筛选（`actor/action/from/to`）。
@@ -165,7 +126,7 @@ docker compose down
 docker image rm okey:1.0.0
 ```
 
-**永久删除项目目录会同时销毁数据库、加密密钥和应用文件，无法通过镜像恢复。只有在已分别完成并验证数据库与主密钥备份后，才考虑删除 `/data/apps/okey`。**
+**永久删除项目目录会同时销毁数据库、加密密钥和应用文件，无法通过镜像恢复。只有在已分别完成并验证数据库与主密钥备份后，才考虑删除项目目录。**
 
 Stopping the container keeps the bind-mounted database and master key. Permanently deleting the project directory also destroys both; verify separate, recoverable backups first.
 
@@ -199,29 +160,19 @@ revoke their own tokens, and change their own password. No secret editing,
 export, user management, or audit-log access (admin only; sub-account actions
 are still audited). Deleting a sub-account revokes all its tokens.
 分账号建令牌时经 ntfy 通知主账号（登录/吊销不通知，失败不阻塞）：
-环境变量 `NTFY_URL`（设空关闭）、`NTFY_TOPIC`（默认 alerts）、
-`NTFY_AUTH`（user:password，只走环境变量/.env，不硬编码）。Compose 默认不设置 `NTFY_URL`（通知关闭）；需要通知时在 `.env` 中设置 `NTFY_URL=http://<your-server-ip>:8095` 等你信任的通知服务地址，该 HTTP 地址仅适用于可信局域网。通知包含分账号名、密钥名和备注，不包含令牌明文。
+环境变量 `NTFY_URL`（默认空=关闭）、`NTFY_TOPIC`（默认 okey）、
+`NTFY_AUTH`（user:password，只走环境变量/.env，不硬编码）、`PUBLIC_URL`（通知点击跳转地址，默认空）、`OKEY_HELP_ADDRESS`（`/api/help` 里显示的地址，默认占位符）。通知包含分账号名、密钥名和备注，不包含令牌明文；不需要通知就保持 `NTFY_URL` 为空。
 分账号建令牌先挂起待审批（状态 pending，令牌暂不可用），ntfy 通知主账号（建令牌限流：分账号 10 次/5 分钟、主账号 60 次/5 分钟，通知 60 秒内合并）；
-主账号界面「待审批令牌」列表批准后生效、拒绝则作废（rejected）。
+主账号界面「待审批令牌」列表批准后生效、拒绝则作废（rejected）；pending 超过 7 天未批准自动失效并入审计（`token_pending_expired`）。
 分账号界面显示令牌状态待审批/已生效/已拒绝。主账号自己建令牌免审批。
 审批动作入审计（token_approve / token_reject）。审计日志主账号界面分页查看全部（每页 50 条），「导出日志」下载全部日志 CSV（含哈希链字段，导出动作本身入审计）。
 AI 调用：`GET /api/help` 纯文本全流程说明（登录→建令牌→等审批→代理调用），
 默认英文，带 `Accept-Language: zh` 或 `?lang=zh` 返回中文（`?lang=en` 强制英文）；
 `GET /api/my/tokens`、`GET /api/tokens/<id>` 查令牌审批状态。
 
-## 更新记录 / Changelog
-
-### 2026-12-28
-- 令牌：新增有效期（1–3650 天）、允许方法与允许路径限制、用量统计（成功/失败次数、最近使用）、续期与彻底删除（purge）、管理员一键清理失效令牌。
-- 分账号：申请令牌挂起待审批，ntfy 通知主账号；批准/拒绝入审计；`GET /api/my/tokens`、`GET /api/tokens/<id>` 查询审批状态与限制。
-- 审计：操作人/动作/日期筛选、CSV 导出（公式注入中和）、`GET /api/audit/verify` 哈希链校验；审计写失败时敏感操作整笔回滚。
-- 备份：预导入回滚快照只保留最近 5 份；备份尾字节严格校验；短密钥跳过脱敏避免误伤；示例命令引号转义修复。
-- 安全：登录限流与安全告警（同 IP 登录失败、无效令牌请求）、移除密钥末 4 位指纹展示、请求头去重。
-- 界面：手机端紧凑条目、原地展开、排序切换、长按不弹系统菜单；键名/值列不换行、域名可断行、窄屏隐藏注入方式列；确认弹窗统一、待审角标、表头排序、favicon。
-
 ## 申请凭据 kka_ / Apply keys
 主账号在分账号弹窗给分账号发放申请凭据（`kka_`，只显示一次，库里只存
-sha256 哈希，默认 90 天到期，可设 `allowed_secrets` 白名单）。代理用
+sha256 哈希；弹窗可填凭据名、`allowed_secrets` 白名单和有效天数，默认 90 天）。代理用
 `POST /api/apply/tokens`（Bearer kka_，不收 cookie）提交令牌申请，
 `allowed_methods` 与 `allowed_paths` 必填，申请出的令牌仍是 pending，
 主账号批准后才生效；`GET /api/apply/mine` 查自己申请状态。kka_ 不能
@@ -237,8 +188,29 @@ and poll `GET /api/apply/mine`. A kka_ can never proxy, fetch, approve
 or manage (401). Deleting a sub-account revokes its apply keys; backups
 include apply_keys hashes, pre-kka backups import with none.
 
-## 反馈 / Feedback
-- 首选 GitHub Issues：https://github.com/keikeikei1/Okey/issues （报 bug、提建议请附版本、部署方式和复现步骤，不要贴密钥或令牌）
-- 备选邮箱：wmbxyt@126777.xyz（不方便用 GitHub 时发这里，同样不要发密钥或令牌）
+## 管理员两步验证 / Admin 2FA
+管理员可在改密码弹窗里绑定 TOTP 两步验证（扫码或手动输入密钥），启用后
+管理员登录需动态码或恢复码（恢复码只显示一次，请保存）；子账号、申请
+凭据和令牌调用不受影响。重新绑定时旧验证在新码验证成功前保持有效，
+不会因开始重绑就被关掉；设置/启用/解绑/重生恢复码都要当前密码。
+Admins can enable TOTP two-step verification from the change-password
+dialog; only admin login is challenged. Re-binding keeps the old factor
+valid until the new code verifies. Setup/enable/disable/regenerate all
+require the current password.
 
-Prefer GitHub Issues: https://github.com/keikeikei1/Okey/issues (include version, deployment method and reproduction steps; never paste secrets or tokens). Alternative email: wmbxyt@126777.xyz.
+## HTTPS（可选）/ Optional HTTPS
+默认只绑本机 HTTP，适合局域网/尾网内使用。需要 HTTPS 时在前面加一层
+反向代理，例如 Caddy（自动证书），Okey 本身仍只绑 127.0.0.1：
+
+```caddyfile
+okey.example.com {
+    reverse_proxy 127.0.0.1:8210
+}
+```
+
+把域名换成你自己的，并确保该域名只解析到可信网络；不要把未注册的
+实例暴露到公网（谁先注册谁就是管理员）。
+
+## 反馈 / Feedback
+问题与建议请到 GitHub Issues：https://github.com/keikeikei1/Okey/issues
+（请勿在 Issue 里贴真实密钥、令牌或备份文件。）

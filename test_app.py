@@ -461,9 +461,9 @@ assert m.NTFY_URL == ""
 _calls = []
 _real_post = m.httpx.post
 m.httpx.post = lambda url, **kw: _calls.append((url, kw))
-m.NTFY_URL, m.NTFY_TOPIC, m.NTFY_AUTH = "http://ntfy:8095", "alerts", "wmbxyt:secretpw"
+m.NTFY_URL, m.NTFY_TOPIC, m.NTFY_AUTH = "http://ntfy:8095", "alerts-test", "user:secretpw"
 m._notify_send("hello")
-assert _calls and _calls[0][0] == "http://ntfy:8095/alerts", _calls
+assert _calls and _calls[0][0] == "http://ntfy:8095/alerts-test", _calls
 assert _calls[0][1]["headers"]["Authorization"].startswith("Basic "), _calls
 assert b"secretpw" not in _calls[0][1]["content"]
 m.httpx.post = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("down"))
@@ -659,8 +659,8 @@ assert {"invalid allowed_domains", "wildcard too broad", "invalid inject_name", 
 # Compose notification behavior is explicit in deployment documentation.
 _compose = open(os.path.join(os.path.dirname(__file__), "compose.yaml"), encoding="utf-8").read()
 _readme = open(os.path.join(os.path.dirname(__file__), "README.md"), encoding="utf-8").read()
-assert "NTFY_URL: ${NTFY_URL-}" in _compose
-assert "NTFY_URL" in _readme
+assert "NTFY_URL:" in _compose and "PUBLIC_URL:" in _compose
+assert "`NTFY_URL`（默认空=关闭）" in _readme
 assert "rm -rf" not in _readme
 
 # revoke token
@@ -1131,8 +1131,8 @@ assert _r.returncode == 0 and "SETUP-IMPORT-AUDIT-FAIL-OK" in _r.stdout, (_r.std
 _src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.py")).read()
 assert 'threads=int(os.environ.get("THREADS","32"))' in _src
 _compose = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "compose.yaml")).read()
-# ${VAR-default} (no colon): an explicitly empty UPSTREAM_PROXY turns the
-# upstream proxy OFF instead of falling back to the default
+# Public compose ships an empty UPSTREAM_PROXY default (proxy OFF);
+# the app treats "" as no proxy (UPSTREAM_PROXY or None).
 assert "${UPSTREAM_PROXY-}" in _compose and "${UPSTREAM_PROXY:-" not in _compose
 # dialogs live outside #mainview: opening pw/users from the log view used
 # to render 0x0 inside the hidden main view (page looked frozen)
@@ -2060,6 +2060,7 @@ _r = _tc.post("/api/2fa/setup", json={"password": "testpass123"}, headers={"X-CS
 assert _r.status_code == 200, _r.data
 _t2 = _r.get_json(); _secret_b32 = _t2["secret"]
 assert len(_secret_b32) >= 26 and _t2["otpauth"].startswith("otpauth://totp/")
+assert _t2["qr"].startswith("data:image/svg+xml;base64,") and len(_t2["qr"]) > 500, _t2["qr"][:80]
 import base64 as _b64mod
 _raw_secret = _b64mod.b32decode(_secret_b32 + "=" * (-len(_secret_b32) % 8))
 assert m._totp_match(_raw_secret, m._totp_code(_raw_secret, int(time.time()) // 30)) is not None
@@ -2272,6 +2273,103 @@ _decide = _src2.split("async function decideTok")[1].split("async function appro
 assert "cfAsk(I[lang].cfapprove" in _decide and "cfAsk(I[lang].cfreject" in _decide
 assert "await api(" in _decide and _decide.index("cfAsk") < _decide.index("await api(")
 assert "confirm(" not in _src2
+# apply-key list load failure must surface, not pretend empty / allow duplicate issue
+_load = _src2.split("async function loadUsers")[1].split("async function issueApply")[0]
+assert "applyloadfail" in _load and "akerr" in _load and "catch(e){}" not in _load
+assert "disabled" in _load
+# ---- final: default 90d, pending 7d expiry, apply form, scope, recovery modal, rebind ----
+_src3 = pathlib.Path("app.py").read_text(encoding="utf-8")
+assert "192."+"168." not in _src3 and "100."+"113." not in _src3
+assert 'os.environ.get("PUBLIC_URL"' in _src3 and 'os.environ.get("OKEY_HELP_ADDRESS"' in _src3
+assert "let _t2Saved=true;" in _src3 and "_t2Saved=true;" in _src3.split("async function totpSettings")[1].split("t2Open(body)")[0]
+assert "ak-allow" in _src3 and "ak-days" in _src3 and "allowed_secrets=_allow" in _src3
+assert "allowed_domains:_f.x.allowed_domains" in _src3 and "allow_fetch:_f.x.allow_fetch" in _src3
+assert "te_exp.value='90'" in _src3
+_fc = m.app.test_client()
+_r = _fc.post("/api/login", json={"username": "kk", "password": "testpass123"})
+assert _r.status_code == 200 and _r.get_json().get("need_2fa") is True, _r.data
+while int(time.time()) // 30 <= m._totp_row("kk")["last_used_step"]:
+    time.sleep(0.2)
+assert _fc.post("/api/login/2fa", json={"code": m._totp_code(_raw_secret, int(time.time()) // 30)}).status_code == 200
+_FH = {"X-CSRF-Token": _fc.get_cookie("okey_csrf").value}
+_secrets = _fc.get("/api/secrets").get_json()
+_fsid2 = [x for x in _secrets if x["key_name"] == "API_KEY"][0]["id"]
+_now = int(time.time())
+_r = _fc.post(f"/api/secrets/{_fsid2}/tokens", json={"name": "default90"}, headers=_FH)
+assert _r.status_code == 200 and abs(_r.get_json()["expires_at"] - (_now + 90 * 86400)) <= 5, _r.data
+_r = _fc.post(f"/api/secrets/{_fsid2}/tokens", json={"name": "neverexplicit", "expires_in_days": None}, headers=_FH)
+assert _r.status_code == 200 and _r.get_json()["expires_at"] is None, _r.data
+_r = _fc.post(f"/api/secrets/{_fsid2}/tokens", json={"name": "thirty", "expires_in_days": 30}, headers=_FH)
+assert abs(_r.get_json()["expires_at"] - (_now + 30 * 86400)) <= 5, _r.data
+# apply key with scope + days (what the new UI form sends)
+_r = _fc.post("/api/users/applybot/apply-keys",
+              json={"name": "scoped", "allowed_secrets": "API_KEY", "expires_in_days": 30}, headers=_FH)
+assert _r.status_code == 200 and _r.get_json()["allowed_secrets"] == "API_KEY", _r.data
+assert abs(_r.get_json()["expires_at"] - (_now + 30 * 86400)) <= 5
+_ak2 = _r.get_json()["apply_key"]
+_KH2 = {"Authorization": f"Bearer {_ak2}"}
+_ac3 = m.app.test_client()
+_r = _ac3.post("/api/apply/tokens", json={"secret": "API_KEY", "name": "pend90",
+               "allowed_methods": "POST", "allowed_paths": "/emails"}, headers=_KH2)
+assert _r.status_code == 200 and _r.get_json()["status"] == "pending", _r.data
+assert abs(_r.get_json()["expires_at"] - (_now + 90 * 86400)) <= 5, _r.data
+_pend_id = _r.get_json()["token_id"]
+_r = _ac3.post("/api/apply/tokens", json={"secret": "OTHER_KEY", "name": "nope",
+               "allowed_methods": "POST", "allowed_paths": "/emails"}, headers=_KH2)
+assert _r.status_code == 403, _r.data  # allowlist enforced
+# backdate pending >7d -> sweep on secrets list, audited, approve 409
+_dbp = m.db(); _dbp.execute("UPDATE tokens SET created=? WHERE id=?", (_now - 8 * 86400, _pend_id)); _dbp.commit(); _dbp.close()
+_fc.get("/api/secrets")
+_dbp = m.db()
+_row = _dbp.execute("SELECT status,revoked FROM tokens WHERE id=?", (_pend_id,)).fetchone()
+_aud = _dbp.execute("SELECT COUNT(*) FROM audit WHERE action='token_pending_expired' AND detail LIKE ?",
+                    (f"#{_pend_id} %",)).fetchone()[0]
+_dbp.close()
+assert _row[0] == "rejected" and _row[1] == 1 and _aud == 1, (_row, _aud)
+assert _fc.post(f"/api/tokens/{_pend_id}/approve", headers=_FH).status_code == 409
+# fresh pending survives sweep
+_r = _ac3.post("/api/apply/tokens", json={"secret": "API_KEY", "name": "pendfresh",
+               "allowed_methods": "POST", "allowed_paths": "/emails", "expires_in_days": 30}, headers=_KH2)
+_fresh_id = _r.get_json()["token_id"]
+_fc.get("/api/secrets")
+_dbp = m.db(); _row = _dbp.execute("SELECT status FROM tokens WHERE id=?", (_fresh_id,)).fetchone(); _dbp.close()
+assert _row[0] == "pending", _row
+assert _fc.post(f"/api/tokens/{_fresh_id}/reject", headers=_FH).status_code == 200
+# rebind: setup must not disable live 2FA; enable needs password + new code
+assert _fc.get("/api/2fa/status", headers=_FH).get_json()["enabled"] is True
+assert _fc.post("/api/2fa/setup", json={}, headers=_FH).status_code == 401
+while int(time.time()) // 30 <= m._totp_row("kk")["last_used_step"]:
+    time.sleep(0.2)
+_r = _fc.post("/api/2fa/setup", json={"password": "testpass123",
+              "code": m._totp_code(_raw_secret, int(time.time()) // 30)}, headers=_FH)
+assert _r.status_code == 200, _r.data
+_new_b32 = _r.get_json()["secret"]
+_new_raw = _b64mod.b32decode(_new_b32 + "=" * (-len(_new_b32) % 8))
+assert _fc.get("/api/2fa/status", headers=_FH).get_json()["enabled"] is True
+assert m._totp_enabled("kk") is True
+# old secret still the live one (login still challenged, old code accepted)
+_lc = m.app.test_client()
+_r = _lc.post("/api/login", json={"username": "kk", "password": "testpass123"})
+assert _r.get_json().get("need_2fa") is True, _r.data
+while int(time.time()) // 30 <= m._totp_row("kk")["last_used_step"]:
+    time.sleep(0.2)
+assert _lc.post("/api/login/2fa", json={"code": m._totp_code(_raw_secret, int(time.time()) // 30)}).status_code == 200
+# enable gates: wrong password 401, then correct password + new code 200
+assert _fc.post("/api/2fa/enable", json={"password": "wrongpass999",
+                "code": m._totp_code(_new_raw, int(time.time()) // 30)}, headers=_FH).status_code == 401
+assert m._totp_enabled("kk") is True
+_r = _fc.post("/api/2fa/enable", json={"password": "testpass123",
+              "code": m._totp_code(_new_raw, int(time.time()) // 30)}, headers=_FH)
+assert _r.status_code == 200 and len(_r.get_json()["recovery_codes"]) == 10, _r.data
+assert m._totp_pending_row("kk") is None
+_lc2 = m.app.test_client()
+_r = _lc2.post("/api/login", json={"username": "kk", "password": "testpass123"})
+assert _r.get_json().get("need_2fa") is True
+while int(time.time()) // 30 <= m._totp_row("kk")["last_used_step"]:
+    time.sleep(0.2)
+assert _lc2.post("/api/login/2fa", json={"code": m._totp_code(_new_raw, int(time.time()) // 30)}).status_code == 200
+print("FINAL ROUND TESTS PASSED")
+print("APPLY LOADFAIL TESTS PASSED")
 print("EXPIRY-UI CONFIRM TESTS PASSED")
 print("AUDITFIX REGRESSIONS PASSED")
 

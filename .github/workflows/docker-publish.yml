@@ -1,6 +1,7 @@
 name: Publish Docker image
 
-# 构建并推送 GHCR 镜像。触发：推送 vX.Y.Z tag，或手动触发（仅构建校验）。
+# 构建并推送 GHCR 镜像（linux/amd64 + linux/arm64 双架构）。
+# 触发：推送 vX.Y.Z tag 才真发布；手动触发只构建校验、不推送。
 # 版本号三处一致：git tag vX.Y.Z、镜像 tag X.Y.Z、README 发布说明。
 on:
   push:
@@ -30,11 +31,11 @@ jobs:
       - name: Extract version from tag
         id: ver
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-      - name: Build and push (arm64 first release)
+      - name: Build and push (amd64 + arm64)
         uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: linux/arm64
+          platforms: linux/amd64,linux/arm64
           push: ${{ startsWith(github.ref, 'refs/tags/') }}
           tags: |
             ghcr.io/keikeikei1/okey:${{ steps.ver.outputs.version }}
