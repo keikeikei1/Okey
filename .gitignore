@@ -21,3 +21,6 @@ __pycache__/
 # Local token files
 .muse_token*
 *.pending
+
+# Local backup directories (never commit)
+/backup*/

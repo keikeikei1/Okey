@@ -1936,7 +1936,9 @@ def api_help():
     # plain-text guide for AI agents (no secrets in here)
     lang = _help_lang()
     _addr = HELP_ADDRESS or "http://<your-host>:8210"
-    resp = Response((HELP_TEXT_ZH if lang == "zh" else HELP_TEXT_EN).replace("__OKEY_ADDRESS__", _addr),
+    _addr_zh = _addr.replace("(LAN)", "（局域网）").replace("(tailnet)", "（尾网）").replace(" or ", " 或 ")
+    _addr_en = _addr.replace("（局域网）", "(LAN)").replace("（尾网）", "(tailnet)").replace(" 或 ", " or ")
+    resp = Response((HELP_TEXT_ZH.replace("__OKEY_ADDRESS__", _addr_zh) if lang == "zh" else HELP_TEXT_EN.replace("__OKEY_ADDRESS__", _addr_en)),
                     mimetype="text/plain; charset=utf-8")
     resp.headers["Content-Language"] = "zh-CN" if lang == "zh" else "en"
     resp.headers["Vary"] = "Accept-Language"

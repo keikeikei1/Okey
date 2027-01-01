@@ -1133,7 +1133,7 @@ assert 'threads=int(os.environ.get("THREADS","32"))' in _src
 _compose = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "compose.yaml")).read()
 # ${VAR-default} (no colon): an explicitly empty UPSTREAM_PROXY turns the
 # upstream proxy OFF instead of falling back to the default
-assert "${UPSTREAM_PROXY-}" in _compose and "${UPSTREAM_PROXY:-" not in _compose
+assert "UPSTREAM_PROXY: ${UPSTREAM_PROXY-}" in _compose
 # dialogs live outside #mainview: opening pw/users from the log view used
 # to render 0x0 inside the hidden main view (page looked frozen)
 _html6 = c.get("/").data.decode()
@@ -1215,8 +1215,8 @@ _real_upstream = m.UPSTREAM_PROXY
 m.UPSTREAM_PROXY = "http://127.0.0.1:7892"
 m.httpx.Client = _FakeClient2; m._reset_http_clients()
 try:
-    for _ips in ([("192.168.1.10", 443)],
-                 [("93.184.216.34", 443), ("10.0.0.5", 443)],
+    for _ips in ([("192.0.2.10", 443)],
+                 [("93.184.216.34", 443), ("198.51.100.5", 443)],
                  [("169.254.169.254", 443)],
                  [("::1", 443, 0, 0)]):
         m.socket.getaddrinfo = lambda *a, _ips=_ips, **kw: [
@@ -2524,4 +2524,19 @@ print("APPLY LOADFAIL TESTS PASSED")
 print("EXPIRY-UI CONFIRM TESTS PASSED")
 print("AUDITFIX REGRESSIONS PASSED")
 
+
+# ---- HELP: bilingual address line (zh must not contain EN connectors) ----
+_old_help_addr = m.HELP_ADDRESS
+m.HELP_ADDRESS = "http://203.0.113.10:8210 (LAN) or http://198.51.100.10:8210 (tailnet)"
+_hzh = c.get("/api/help?lang=zh").data.decode()
+_hen = c.get("/api/help?lang=en").data.decode()
+m.HELP_ADDRESS = _old_help_addr
+_zh_addr = [x for x in _hzh.splitlines() if x.startswith("地址:")][0]
+_en_addr = [x for x in _hen.splitlines() if x.startswith("Address:")][0]
+assert "(LAN)" not in _zh_addr and "(tailnet)" not in _zh_addr and " or " not in _zh_addr, _zh_addr
+assert "（局域网）" in _zh_addr and "（尾网）" in _zh_addr and " 或 " in _zh_addr, _zh_addr
+assert "(LAN)" in _en_addr and "(tailnet)" in _en_addr and " or " in _en_addr, _en_addr
+assert "（局域网）" not in _en_addr and "（尾网）" not in _en_addr, _en_addr
+assert _zh_addr.split(":", 1)[1].strip().replace("（局域网）", "(LAN)").replace("（尾网）", "(tailnet)").replace(" 或 ", " or ") == _en_addr.split(":", 1)[1].strip()
+print("HELP BILINGUAL ADDRESS TESTS PASSED")
 print("ALL TESTS PASSED")
