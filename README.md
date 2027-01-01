@@ -194,3 +194,30 @@ Admins can enable TOTP two-step verification from the change-password
 dialog; only admin login is challenged. Re-binding keeps the old factor
 valid until the new code verifies. Setup/enable/disable/regenerate all
 require the current password.
+
+## 更新提醒 / Update reminder
+默认关闭、不外联。显式设置 `UPDATE_CHECK_URL` 后，服务端至多每 24 小时
+检查一次最新版本标记（3 秒超时、失败静默、并发单飞只发一次），仅当存在
+严格更高的 `vX.Y.Z` 版本时给管理员显示页内横条；只提示、绝不自动下载或
+升级，关闭状态按版本记住。当前版本由 `APP_VERSION` 给出（默认 `1.0.0`）。
+Disabled by default with no outbound requests. Set `UPDATE_CHECK_URL`
+explicitly to enable: the server checks a latest-version marker at most
+once per 24h (3s timeout, silent on failure, single-flight under
+concurrency) and shows an in-page banner to admins only when a strictly
+newer `vX.Y.Z` exists. It never downloads or upgrades anything;
+dismissal is remembered per version. Current version: `APP_VERSION`
+(default `1.0.0`).
+
+## 公网 HTTPS / Public HTTPS
+应用本身只提供明文 HTTP（局域网/尾网直连）。如需公网访问，请在前面放
+终止 TLS 的反向代理（例如 Cloudflare Tunnel：边缘 HTTPS 回源到本应用的
+明文端口）。请求经 HTTPS 到达（代理设置 `X-Forwarded-Proto: https`）时，
+会话 Cookie 自动带 `Secure` 标志；直连明文登录不受影响。公网暴露后请
+立即给管理员开启两步验证。
+The app itself serves plain HTTP only (direct LAN/tailnet access). For
+public access, put a TLS-terminating reverse proxy in front (e.g.
+Cloudflare Tunnel: edge HTTPS forwarding to this app's plain-HTTP port).
+Session cookies get the `Secure` flag only on HTTPS requests
+(`X-Forwarded-Proto: https`); direct plain-HTTP login is unaffected.
+Once exposed publicly, enable two-step verification for the admin
+account right away.

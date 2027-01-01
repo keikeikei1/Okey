@@ -57,6 +57,13 @@ assert "master_key" not in r.get_json()  # never shown again
 assert m.SESSION_TTL == 3*3600
 set_cookies = r.headers.getlist("Set-Cookie")
 assert len(set_cookies) == 2 and all("Max-Age=10800" in h for h in set_cookies), set_cookies
+# HTTPS-aware cookies: Secure only behind a TLS-terminating proxy
+# (X-Forwarded-Proto: https); direct plain-HTTP LAN/tailnet login stays usable.
+assert all("Secure" not in h for h in set_cookies), set_cookies
+_cs = m.app.test_client()
+_rhttps = _cs.post("/api/login", json={"username":"kk","password":"testpass123"}, headers={"X-Forwarded-Proto":"https"})
+assert _rhttps.status_code == 200, _rhttps.data
+assert len(_rhttps.headers.getlist("Set-Cookie")) == 2 and all("Secure" in h for h in _rhttps.headers.getlist("Set-Cookie")), _rhttps.headers.getlist("Set-Cookie")
 session_exp = int(c.get_cookie("okey_session").value.rsplit(".", 3)[2])
 assert abs(session_exp - (int(time.time()) + 3*3600)) <= 2, session_exp
 csrf = c.get_cookie("okey_csrf").value
@@ -2471,6 +2478,7 @@ assert "cfgen:'" in _bx_html and "cfgen:'Create a new token?" in _bx_html
 _bx_save = _bx_html[_bx_html.index("async function saveTok"):_bx_html.index("async function renewTok")]
 assert "cfAsk(I[lang].cfedittok" in _bx_save
 assert "if(!_shorten)" in _bx_save and "confirm_shorten=true" in _bx_save
+assert _bx_save.count("_shorten=false") == 1, "duplicate JS declaration would hide login form"
 assert _bx_save.index("cfAsk(I[lang].cfedittok") < _bx_save.index("await api('PATCH'")
 assert "cfedittok:'" in _bx_html
 _bx_sec = _bx_html[_bx_html.index("async function addSecret"):_bx_html.index("async function delSecret")]
@@ -2540,4 +2548,114 @@ assert "（局域网）" not in _en_addr and "（尾网）" not in _en_addr, _en
 assert _zh_addr.split(":", 1)[1].strip().replace("（局域网）", "(LAN)").replace("（尾网）", "(tailnet)").replace(" 或 ", " or ") == _en_addr.split(":", 1)[1].strip()
 print("HELP BILINGUAL ADDRESS TESTS PASSED")
 
+# ---- UPD: n8 update reminder (admin-only, default off = no outbound request) ----
+assert m.APP_VERSION == "1.0.0"
+assert m.UPDATE_CHECK_INTERVAL_SECONDS >= 86400
+assert m._parse_version("v1.2.3") == (1, 2, 3) and m._parse_version("V1.2.3") == (1, 2, 3)
+assert m._parse_version("1.2") is None and m._parse_version("vv1.2.3") is None and m._parse_version("v1.2.3.4") is None
+assert m._parse_version("abc") is None and m._parse_version("") is None and m._parse_version("1.2.3.4") is None
+_ac = m.app.test_client()
+_r = _ac.post("/api/login", json={"username": "kk", "password": "testpass123"})
+if (_r.get_json() or {}).get("need_2fa"):
+    while int(time.time()) // 30 <= m._totp_row("kk")["last_used_step"]: time.sleep(0.2)
+    _r = _ac.post("/api/login/2fa", json={"code": m._totp_code(_new_raw, int(time.time()) // 30)})
+assert _r.status_code == 200, _r.data
+_ACH = {"X-CSRF-Token": _ac.get_cookie("okey_csrf").value}
+assert _ac.post("/api/users", json={"username": "updsub", "password": "updsubpass123"}, headers=_ACH).status_code == 200
+_sc = m.app.test_client()
+assert _sc.post("/api/login", json={"username": "updsub", "password": "updsubpass123"}).status_code == 200
+assert _sc.get("/api/update-check").status_code == 403  # sub-account: never disturbed
+assert _ac.delete("/api/users/updsub", headers=_ACH).status_code == 200
+assert m.app.test_client().get("/api/update-check").status_code == 401
+_upd_calls = []
+class _UpdResp:
+    def __init__(self, code, payload): self.status_code = code; self._p = payload
+    def json(self): return self._p
+_orig_httpx_get = m.httpx.get
+def _upd_fake(payload):
+    def f(url, **kw):
+        _upd_calls.append(url); return _UpdResp(200, payload)
+    return f
+def _upd_reset(url):
+    m.UPDATE_CHECK_URL = url; m._update_cache["checked_at"] = 0; m._update_cache["checked_mono"] = None; m._update_cache["latest"] = None; _upd_calls.clear()
+try:
+    _upd_reset("")
+    m.httpx.get = _upd_fake({"tag_name": "v9.9.9"})
+    _r = _ac.get("/api/update-check"); assert _r.status_code == 200, _r.data
+    _j = _r.get_json(); assert _j["enabled"] is False and _j["update_available"] is False and _j["latest"] is None and _j["current"] == "1.0.0", _j
+    assert _upd_calls == [], _upd_calls
+    _upd_reset("https://example.test/latest.json")
+    m.httpx.get = _upd_fake({"tag_name": "v9.9.9"})
+    _j = _ac.get("/api/update-check").get_json()
+    assert _j["enabled"] is True and _j["update_available"] is True and _j["latest"] == "9.9.9", _j
+    assert len(_upd_calls) == 1
+    _j = _ac.get("/api/update-check").get_json(); assert _j["update_available"] is True and len(_upd_calls) == 1
+    # Concurrency: 8 parallel checks share exactly ONE outbound request
+    # and all see the same result (single-flight regression: the lock must
+    # not be released before httpx.get).
+    _upd_reset("https://example.test/latest.json")
+    _barrier = threading.Barrier(8)
+    def _upd_slow(url, **kw):
+        _upd_calls.append(url); time.sleep(0.3); return _UpdResp(200, {"tag_name": "v9.9.9"})
+    m.httpx.get = _upd_slow
+    _results = []
+    def _upd_worker():
+        _barrier.wait(timeout=10)
+        _results.append(_ac.get("/api/update-check").get_json())
+    _threads = [threading.Thread(target=_upd_worker) for _ in range(8)]
+    for _t in _threads: _t.start()
+    for _t in _threads: _t.join(timeout=20)
+    assert len(_upd_calls) == 1, _upd_calls
+    assert len(_results) == 8 and all(r["update_available"] is True and r["latest"] == "9.9.9" for r in _results), _results
+    # Still inside the 24h window: no second outbound request.
+    assert _ac.get("/api/update-check").get_json()["update_available"] is True and len(_upd_calls) == 1
+    # Past the window: exactly one more check is allowed.
+    m._update_cache["checked_mono"] -= m.UPDATE_CHECK_INTERVAL_SECONDS + 1
+    m.httpx.get = _upd_fake({"tag_name": "v9.9.9"})
+    assert _ac.get("/api/update-check").get_json()["update_available"] is True and len(_upd_calls) == 2
+    # Failing source under concurrency: exactly one attempt, silent for all.
+    _upd_reset("https://example.test/latest.json")
+    _fail_calls = []
+    def _upd_fail(url, **kw):
+        _fail_calls.append(url); time.sleep(0.2); raise RuntimeError("no outbound network")
+    m.httpx.get = _upd_fail
+    _results.clear()
+    def _upd_worker2():
+        _barrier.wait(timeout=10)
+        _r = _ac.get("/api/update-check"); _results.append((_r.status_code, _r.get_json()["update_available"]))
+    _threads = [threading.Thread(target=_upd_worker2) for _ in range(8)]
+    for _t in _threads: _t.start()
+    for _t in _threads: _t.join(timeout=20)
+    assert len(_fail_calls) == 1, _fail_calls
+    assert len(_results) == 8 and all(s == 200 and ok is False for s, ok in _results), _results
+    _upd_reset("https://example.test/latest.json")
+    m.httpx.get = _upd_fake({"tag_name": "v0.9.0"})
+    assert _ac.get("/api/update-check").get_json()["update_available"] is False
+    _upd_reset("https://example.test/latest.json")
+    m.httpx.get = _upd_fake({"version": "1.0.0"})
+    assert _ac.get("/api/update-check").get_json()["update_available"] is False
+    _upd_reset("https://example.test/latest.json")
+    m.httpx.get = _upd_fake({"tag_name": "v1.2"})
+    assert _ac.get("/api/update-check").get_json()["update_available"] is False
+    _upd_reset("https://example.test/latest.json")
+    def _upd_boom(url, **kw): raise RuntimeError("no outbound network")
+    m.httpx.get = _upd_boom
+    _r = _ac.get("/api/update-check"); assert _r.status_code == 200 and _r.get_json()["update_available"] is False, _r.data
+finally:
+    m.httpx.get = _orig_httpx_get; m.UPDATE_CHECK_URL = ""
+    m._update_cache["checked_at"] = 0; m._update_cache["checked_mono"] = None; m._update_cache["latest"] = None
+_upd_html = _ac.get("/").data.decode()
+assert 'id="updbar"' in _upd_html and "function checkUpdate" in _upd_html and "function dismissUpdate" in _upd_html
+assert "okey_upd_dismissed" in _upd_html and "localStorage" not in _upd_html
+assert "updMsg:'" in _upd_html and "updLater:'稍后'" in _upd_html and "updLater:'Later'" in _upd_html
+assert "updClose:'关闭'" in _upd_html and "updClose:'Dismiss'" in _upd_html
+assert "#updbar{" in _upd_html
+_show_seg = _upd_html[_upd_html.index("async function show("):_upd_html.index("async function load(")]
+assert "checkUpdate()" in _show_seg and "isAdmin()" in _upd_html[_upd_html.index("function checkUpdate"):][:120]
+_hupd_zh = c.get("/api/help?lang=zh").data.decode(); _hupd_en = c.get("/api/help?lang=en").data.decode()
+assert "UPDATE_CHECK_URL" in _hupd_zh and "更新提醒" in _hupd_zh and "当前版本：1.0.0" in _hupd_zh, _hupd_zh[:400]
+assert "UPDATE_CHECK_URL" in _hupd_en and "Current version: 1.0.0" in _hupd_en, _hupd_en[:400]
+assert "Public HTTPS" in _hupd_en and "X-Forwarded-Proto: https" in _hupd_en and "__OKEY_PUBLIC_URL__" not in _hupd_en
+assert "公网 HTTPS" in _hupd_zh and "X-Forwarded-Proto: https" in _hupd_zh and "__OKEY_PUBLIC_URL__" not in _hupd_zh
+print("UPD REMIND TESTS PASSED")
 print("ALL TESTS PASSED")
