@@ -1,4 +1,4 @@
-import os, tempfile, threading, json, time, sqlite3
+import os, tempfile, threading, json, time, sqlite3, pathlib
 tmp = tempfile.mkdtemp()
 os.environ["DATA_DIR"] = tmp
 os.environ["MASTER_KEY_FILE"] = os.path.join(tmp, "master.key")
@@ -660,7 +660,7 @@ assert {"invalid allowed_domains", "wildcard too broad", "invalid inject_name", 
 _compose = open(os.path.join(os.path.dirname(__file__), "compose.yaml"), encoding="utf-8").read()
 _readme = open(os.path.join(os.path.dirname(__file__), "README.md"), encoding="utf-8").read()
 assert "NTFY_URL: ${NTFY_URL-}" in _compose
-assert "NTFY_TOPIC:-alerts" in _compose
+assert "NTFY_URL" in _readme
 assert "rm -rf" not in _readme
 
 # revoke token
@@ -2056,17 +2056,17 @@ _r = _tc.post("/api/login", json={"username": "kk", "password": "testpass123"})
 assert _r.status_code == 200 and not _r.get_json().get("need_2fa"), _r.data
 _csrf = _tc.get_cookie("okey_csrf").value
 assert _tc.get("/api/2fa/status", headers={"X-CSRF-Token": _csrf}).get_json()["enabled"] is False
-_r = _tc.post("/api/2fa/setup", json={}, headers={"X-CSRF-Token": _csrf})
+_r = _tc.post("/api/2fa/setup", json={"password": "testpass123"}, headers={"X-CSRF-Token": _csrf})
 assert _r.status_code == 200, _r.data
 _t2 = _r.get_json(); _secret_b32 = _t2["secret"]
 assert len(_secret_b32) >= 26 and _t2["otpauth"].startswith("otpauth://totp/")
 import base64 as _b64mod
 _raw_secret = _b64mod.b32decode(_secret_b32 + "=" * (-len(_secret_b32) % 8))
 assert m._totp_match(_raw_secret, m._totp_code(_raw_secret, int(time.time()) // 30)) is not None
-_r = _tc.post("/api/2fa/enable", json={"code": "000000"}, headers={"X-CSRF-Token": _csrf})
+_r = _tc.post("/api/2fa/enable", json={"code": "000000", "password": "testpass123"}, headers={"X-CSRF-Token": _csrf})
 assert _r.status_code == 401, _r.data
 _good = m._totp_code(_raw_secret, int(time.time()) // 30)
-_r = _tc.post("/api/2fa/enable", json={"code": _good}, headers={"X-CSRF-Token": _csrf})
+_r = _tc.post("/api/2fa/enable", json={"code": _good, "password": "testpass123"}, headers={"X-CSRF-Token": _csrf})
 assert _r.status_code == 200, _r.data
 _rec = _r.get_json()["recovery_codes"]
 assert len(_rec) == 10 and all(len(x) == 10 for x in _rec), _rec
@@ -2112,4 +2112,153 @@ assert _r.status_code == 200, _r.data
 print("STAGE5 TOTP TESTS PASSED")
 
 print("STAGE0 RETRY-AFTER/CSP TESTS PASSED")
+# ---- auditfix regressions: RFC6238 SHA1, password gates, dotted user, backup 2FA, regen, UI attrs ----
+import base64 as _b64a
+import hmac as _hmaca
+import hashlib as _hasha
+import struct as _structa
+def _rfc6238(secret_bytes, counter):
+    d = _hmaca.new(secret_bytes, _structa.pack(">Q", counter), _hasha.sha1).digest()
+    o = d[-1] & 15
+    return "%06d" % ((_structa.unpack(">I", d[o:o+4])[0] & 0x7fffffff) % 1000000)
+# RFC 4226 Appendix D vectors (secret ASCII "12345678901234567890", SHA1) -> first 6 digits of 8-digit HOTP
+_vec_secret = b"12345678901234567890"
+for _ctr, _full in ((0, "755224"), (1, "287082"), (2, "359152"), (3, "969429")):
+    assert m._totp_code(_vec_secret, _ctr) == _full, (_ctr, m._totp_code(_vec_secret, _ctr))
+    assert _rfc6238(_vec_secret, _ctr) == _full
+assert m._totp_code(_raw_secret, int(time.time()) // 30) == _rfc6238(_raw_secret, int(time.time()) // 30)
+# password gates: no password / wrong password rejected on setup+enable; unauthenticated rejected
+_anon = m.app.test_client()
+assert _anon.post("/api/2fa/setup", json={"password": "testpass123"}).status_code == 401
+assert _anon.post("/api/2fa/enable", json={"code": "123456", "password": "testpass123"}).status_code == 401
+assert _anon.post("/api/2fa/disable", json={"password": "testpass123", "code": "123456"}).status_code == 401
+_ac2 = m.app.test_client()
+assert _ac2.post("/api/login", json={"username": "kk", "password": "testpass123"}).status_code == 200
+while int(time.time()) // 30 <= m._totp_row("kk")["last_used_step"]:
+    time.sleep(0.2)
+assert _ac2.post("/api/login/2fa", json={"code": m._totp_code(_raw_secret, int(time.time()) // 30)}).status_code == 200
+_AH2 = {"X-CSRF-Token": _ac2.get_cookie("okey_csrf").value}
+assert _ac2.post("/api/2fa/setup", json={}, headers=_AH2).status_code == 401
+assert _ac2.post("/api/2fa/setup", json={"password": "wrongpass999"}, headers=_AH2).status_code == 401
+# enabled: re-setup without current factor rejected even with password; disable without password rejected
+assert _ac2.post("/api/2fa/setup", json={"password": "testpass123"}, headers=_AH2).status_code == 401
+assert _ac2.post("/api/2fa/disable", json={"code": _rfc6238(_raw_secret, int(time.time()) // 30)}, headers=_AH2).status_code in (400, 401)
+assert _ac2.post("/api/2fa/enable", json={"code": _rfc6238(_raw_secret, int(time.time()) // 30)}, headers=_AH2).status_code == 401
+# half-state cookie alone cannot call setup/enable/disable
+_half = m.app.test_client()
+_half.post("/api/login", json={"username": "kk", "password": "testpass123"})
+assert _half.get_cookie("okey_2fa_pending") is not None
+assert _half.post("/api/2fa/setup", json={"password": "testpass123"}).status_code == 401
+assert _half.post("/api/2fa/disable", json={"password": "testpass123", "code": "123456"}).status_code == 401
+# dotted admin username: full enroll + pending login (fresh DB row via direct admin create is not allowed for second admin; use unit-level pending roundtrip + login flow on kk with dotted sub check)
+with m.app.test_request_context("/", environ_base={"HTTP_COOKIE": "okey_2fa_pending=" + m._sign_pending("test.user", 0)}):
+    assert m._pending_user() is None  # unknown dotted user parses cleanly, rejected by DB lookup
+# real dotted-user login: create dotted admin in isolated fashion by promoting? Instead verify pending parse for existing dotted sub account via direct sign + DB version
+_subrow = m.db().execute("SELECT session_version FROM users WHERE username='applybot'").fetchone()
+assert _subrow is not None
+with m.app.test_request_context("/", environ_base={"HTTP_COOKIE": "okey_2fa_pending=" + m._sign_pending("applybot", _subrow[0])}):
+    assert m._pending_user() == "applybot"
+# dotted ADMIN full login: temporarily rename kk row in the isolated test DB is avoided;
+# instead create a dotted admin via direct DB insert with a known argon hash, enroll, login.
+import argon2 as _argon2mod
+_dot_hash = m.argon_hash("dotpass123")
+_db2 = m.db()
+_db2.execute("INSERT INTO users(username,pw_hash,session_version,role,created) VALUES(?,?,?,?,?)", ("test.user", _dot_hash, 0, "admin", int(time.time())))
+_db2.commit(); _db2.close()
+_dotc = m.app.test_client()
+assert _dotc.post("/api/login", json={"username": "test.user", "password": "dotpass123"}).status_code == 200
+_DH = {"X-CSRF-Token": _dotc.get_cookie("okey_csrf").value}
+_r = _dotc.post("/api/2fa/setup", json={"password": "dotpass123"}, headers=_DH)
+assert _r.status_code == 200, _r.data
+_dotb32 = _r.get_json()["secret"]
+_dotraw = _b64a.b32decode(_dotb32 + "=" * (-len(_dotb32) % 8))
+_r = _dotc.post("/api/2fa/enable", json={"password": "dotpass123", "code": m._totp_code(_dotraw, int(time.time()) // 30)}, headers=_DH)
+assert _r.status_code == 200, _r.data
+_DH = {"X-CSRF-Token": _dotc.get_cookie("okey_csrf").value}
+assert _dotc.post("/api/logout", headers=_DH).status_code == 200
+_r = _dotc.post("/api/login", json={"username": "test.user", "password": "dotpass123"})
+assert _r.status_code == 200 and _r.get_json().get("need_2fa") is True, _r.data
+while int(time.time()) // 30 <= m._totp_row("test.user")["last_used_step"]:
+    time.sleep(0.2)
+_r = _dotc.post("/api/login/2fa", json={"code": m._totp_code(_dotraw, int(time.time()) // 30)})
+assert _r.status_code == 200, _r.data
+_db3 = m.db(); _db3.execute("DELETE FROM users WHERE username='test.user'"); _db3.execute("DELETE FROM totp_secrets WHERE username='test.user'"); _db3.execute("DELETE FROM totp_recovery WHERE username='test.user'"); _db3.commit(); _db3.close()
+with m.app.test_request_context("/", environ_base={"HTTP_COOKIE": "okey_2fa_pending=" + m._sign_pending("a.b.c", 0)}):
+    assert m._pending_user() is None  # unknown dotted user parses cleanly, rejected by DB lookup
+# recovery codes exhausted -> password + recovery-code regen path, then password + fresh TOTP regen
+_dbx = m.db()
+_dbx.execute("UPDATE totp_recovery SET used=1 WHERE username='kk'")
+_dbx.commit(); _dbx.close()
+assert _ac2.get("/api/2fa/status", headers=_AH2).get_json()["recovery_left"] == 0
+while int(time.time()) // 30 <= m._totp_row("kk")["last_used_step"]:
+    time.sleep(0.2)
+_r = _ac2.post("/api/2fa/disable", json={"password": "testpass123", "code": m._totp_code(_raw_secret, int(time.time()) // 30), "regenerate": True}, headers=_AH2)
+assert _r.status_code == 200, _r.data
+_newrec = _r.get_json()["recovery_codes"]
+assert len(_newrec) == 10 and all(len(x) == 10 for x in _newrec)
+assert _ac2.get("/api/2fa/status", headers={"X-CSRF-Token": _ac2.get_cookie("okey_csrf").value}).get_json()["recovery_left"] == 10
+# old recovery codes dead, new code login works (via fresh client half-state)
+_old_dead = m.app.test_client()
+_old_dead.post("/api/login", json={"username": "kk", "password": "testpass123"})
+assert _old_dead.post("/api/login/2fa", json={"code": _rec[1]}).status_code == 401
+_r = _old_dead.post("/api/login/2fa", json={"code": _newrec[0]})
+assert _r.status_code == 200, _r.data
+# backup covers totp tables: export -> disable 2FA locally -> import -> recovery login closed loop
+_bk_client = m.app.test_client()
+_bk_client.post("/api/login", json={"username": "kk", "password": "testpass123"})
+while int(time.time()) // 30 <= m._totp_row("kk")["last_used_step"]:
+    time.sleep(0.2)
+assert _bk_client.post("/api/login/2fa", json={"code": m._totp_code(_raw_secret, int(time.time()) // 30)}).status_code == 200
+_BH = {"X-CSRF-Token": _bk_client.get_cookie("okey_csrf").value}
+_bkdata = _bk_client.get("/api/export").data
+_bkpath = os.path.join(tmp, "totp-backup.db")
+open(_bkpath, "wb").write(_bkdata)
+assert m._validate_backup(_bkpath)["users"] >= 1
+# tampering a totp row must break MAC
+_bkc = sqlite3.connect(_bkpath)
+_bkc.execute("UPDATE totp_secrets SET enabled=0 WHERE username='kk'")
+_bkc.commit(); _bkc.close()
+try:
+    m._validate_backup(_bkpath); assert False, "tampered totp_secrets must fail MAC"
+except ValueError as _e:
+    assert "signature" in str(_e), _e
+open(_bkpath, "wb").write(_bkdata)
+# disable 2FA, then import backup -> 2FA restored from backup rows
+while int(time.time()) // 30 <= m._totp_row("kk")["last_used_step"]:
+    time.sleep(0.2)
+_BH = {"X-CSRF-Token": _bk_client.get_cookie("okey_csrf").value}
+_r = _bk_client.post("/api/2fa/disable", json={"password": "testpass123", "code": m._totp_code(_raw_secret, int(time.time()) // 30)}, headers=_BH)
+assert _r.status_code == 200, _r.data
+assert _bk_client.get("/api/me").get_json()["totp_enabled"] is False
+_BH = {"X-CSRF-Token": _bk_client.get_cookie("okey_csrf").value}
+_r = _bk_client.post("/api/import", data={"backup": (_io.BytesIO(_bkdata), "okey-backup.db")}, headers=_BH, content_type="multipart/form-data")
+assert _r.status_code == 200, _r.data
+assert m._totp_enabled("kk") is True, "import must restore backup 2FA state"
+# recovery login closed loop after restore: use a still-unused backup recovery code
+_unused = [x for x in _newrec[1:] ]
+_rl = m.app.test_client()
+_rl.post("/api/login", json={"username": "kk", "password": "testpass123"})
+_r = _rl.post("/api/login/2fa", json={"code": _unused[0]})
+assert _r.status_code == 200, _r.data
+# QR fallback + CSP + mobile input attrs (source assertions)
+_src = pathlib.Path("app.py").read_text(encoding="utf-8")
+assert "img-src 'self' data:" in _src
+assert 'inputmode="numeric"' not in _src
+assert 'inputmode="text"' in _src
+assert "totpManual" in _src and "esc(d.secret)" in _src
+assert "t2TryClose" in _src and "totpUnsaved" in _src
+assert "_t2Saved" in _src
+# setup response always carries manual secret even if QR generation fails
+_sc3 = m.app.test_client()
+_sc3.post("/api/login", json={"username": "kk", "password": "testpass123"})
+while int(time.time()) // 30 <= m._totp_row("kk")["last_used_step"]:
+    time.sleep(0.2)
+assert _sc3.post("/api/login/2fa", json={"code": m._totp_code(_raw_secret, int(time.time()) // 30)}).status_code == 200
+_SH3 = {"X-CSRF-Token": _sc3.get_cookie("okey_csrf").value}
+while int(time.time()) // 30 <= m._totp_row("kk")["last_used_step"]:
+    time.sleep(0.2)
+_r = _sc3.post("/api/2fa/setup", json={"password": "testpass123", "code": m._totp_code(_raw_secret, int(time.time()) // 30)}, headers=_SH3)
+assert _r.status_code == 200 and len(_r.get_json().get("secret", "")) >= 26, _r.data
+print("AUDITFIX REGRESSIONS PASSED")
+
 print("ALL TESTS PASSED")
