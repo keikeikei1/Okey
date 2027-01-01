@@ -176,3 +176,9 @@ AI 调用：`GET /api/help` 纯文本全流程说明（登录→建令牌→等�
 - 备份：预导入回滚快照只保留最近 5 份；备份尾字节严格校验；短密钥跳过脱敏避免误伤；示例命令引号转义修复。
 - 安全：登录限流与安全告警（同 IP 登录失败、无效令牌请求）、移除密钥末 4 位指纹展示、请求头去重。
 - 界面：手机端紧凑条目、原地展开、排序切换、长按不弹系统菜单；键名/值列不换行、域名可断行、窄屏隐藏注入方式列；确认弹窗统一、待审角标、表头排序、favicon。
+
+## 反馈 / Feedback
+- 首选 GitHub Issues：https://github.com/keikeikei1/Okey/issues （报 bug、提建议请附版本、部署方式和复现步骤，不要贴密钥或令牌）
+- 备选邮箱：feedback@126777.xyz（不方便用 GitHub 时发这里，同样不要发密钥或令牌）
+
+Prefer GitHub Issues: https://github.com/keikeikei1/Okey/issues (include version, deployment method and reproduction steps; never paste secrets or tokens). Alternative email: feedback@126777.xyz.
