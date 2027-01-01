@@ -2259,6 +2259,20 @@ while int(time.time()) // 30 <= m._totp_row("kk")["last_used_step"]:
     time.sleep(0.2)
 _r = _sc3.post("/api/2fa/setup", json={"password": "testpass123", "code": m._totp_code(_raw_secret, int(time.time()) // 30)}, headers=_SH3)
 assert _r.status_code == 200 and len(_r.get_json().get("secret", "")) >= 26, _r.data
+# ---- expiry-ui: issue/approve/reject confirmations (cfAsk, cancel = no request) ----
+_src2 = pathlib.Path("app.py").read_text(encoding="utf-8")
+assert "cfissueapply" in _src2 and "cfapprove" in _src2 and "cfreject" in _src2
+assert "tokScopeText" in _src2 and "scopeUnlimited" in _src2
+assert "无范围限制（全域）" in _src2
+# cancel paths return before any api() call in the same function body
+import re as _re2
+_issue = _src2.split("async function issueApply")[1].split("async function revokeApply")[0]
+assert "cfAsk(I[lang].cfissueapply" in _issue and "return;" in _issue.split("cfAsk(I[lang].cfissueapply")[1].split("api(")[0]
+_decide = _src2.split("async function decideTok")[1].split("async function approveTok")[0]
+assert "cfAsk(I[lang].cfapprove" in _decide and "cfAsk(I[lang].cfreject" in _decide
+assert "await api(" in _decide and _decide.index("cfAsk") < _decide.index("await api(")
+assert "confirm(" not in _src2
+print("EXPIRY-UI CONFIRM TESTS PASSED")
 print("AUDITFIX REGRESSIONS PASSED")
 
 print("ALL TESTS PASSED")
