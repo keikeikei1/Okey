@@ -20,6 +20,7 @@ UPSTREAM_PROXY = os.environ.get("UPSTREAM_PROXY", "")
 NTFY_URL = os.environ.get("NTFY_URL", "").rstrip("/")  # empty = notifications off
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "okey")
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")  # ntfy Click target; empty = no Click header
+PUBLIC_HTTPS_URL = os.environ.get("OKEY_PUBLIC_HTTPS_URL", "").rstrip("/")  # optional public HTTPS entry shown in /api/help; empty = placeholder (decoupled from PUBLIC_URL)
 HELP_ADDRESS = os.environ.get("OKEY_HELP_ADDRESS", "")  # shown in /api/help; empty = placeholder
 APP_VERSION = os.environ.get("APP_VERSION", "1.0.0").strip() or "1.0.0"  # current version (update reminder + /api/help)
 UPDATE_CHECK_URL = os.environ.get("UPDATE_CHECK_URL", "")  # empty (default) = disabled, NO outbound request
@@ -49,6 +50,11 @@ DUMMY_HASH = ph.hash("dummy-password-for-timing")
 MAX_PW_LEN = 256
 SESSION_COOKIE = "okey_session"
 CSRF_COOKIE = "okey_csrf"
+def _cookie_secure():
+    # Secure only when a trusted TLS-terminating proxy forwarded HTTPS
+    # (X-Forwarded-Proto: https). Direct plain-HTTP LAN/tailnet access
+    # stays usable without the flag.
+    return (request.headers.get("X-Forwarded-Proto", "") or "").strip().lower() == "https"
 def _utf8_ok(s):
     """Reject lone surrogates / non-UTF8 text that later crashes SQLite/UTF-8 binding."""
     try:
@@ -858,8 +864,8 @@ def auth_response(username, extra=None, ver=None):
     body = {"ok": True, "user": username}
     if extra: body.update(extra)
     resp = make_response(jsonify(body))
-    resp.set_cookie(SESSION_COOKIE, sign_session(username, ver), httponly=True, samesite="Strict", max_age=SESSION_TTL, path="/")
-    resp.set_cookie(CSRF_COOKIE, pysecrets.token_urlsafe(24), httponly=False, samesite="Strict", max_age=SESSION_TTL, path="/")
+    resp.set_cookie(SESSION_COOKIE, sign_session(username, ver), httponly=True, samesite="Strict", max_age=SESSION_TTL, path="/", secure=_cookie_secure())
+    resp.set_cookie(CSRF_COOKIE, pysecrets.token_urlsafe(24), httponly=False, samesite="Strict", max_age=SESSION_TTL, path="/", secure=_cookie_secure())
     return resp
 
 @app.route("/api/setup", methods=["POST"])
@@ -982,7 +988,7 @@ def login():
     if user_role(username) == "admin" and _totp_enabled(username):
         resp = make_response(jsonify({"ok": True, "need_2fa": True, "user": username}))
         resp.set_cookie(TOTP_COOKIE, _sign_pending(username, row["session_version"]),
-                        httponly=True, samesite="Strict", max_age=TOTP_PENDING_TTL, path="/")
+                        httponly=True, samesite="Strict", max_age=TOTP_PENDING_TTL, path="/", secure=_cookie_secure())
         return resp
     # Sign with the version captured before verify: if the password was
     # changed (version bumped) while verifying, this session is born
@@ -1003,7 +1009,7 @@ def logout():
         try: c.close()
         except Exception: pass
     resp = make_response(jsonify({"ok": True}))
-    resp.delete_cookie(SESSION_COOKIE); resp.delete_cookie(CSRF_COOKIE)
+    resp.delete_cookie(SESSION_COOKIE, secure=_cookie_secure()); resp.delete_cookie(CSRF_COOKIE, secure=_cookie_secure())
     return resp
 
 
@@ -1144,7 +1150,7 @@ def login_2fa():
         return err("invalid code", 401)
     rate_unrecord(acct_key, reservation); rate_unrecord(ip_key, reservation)
     resp = auth_response(username)
-    resp.delete_cookie(TOTP_COOKIE, path="/")
+    resp.delete_cookie(TOTP_COOKIE, path="/", secure=_cookie_secure())
     return resp
 
 def _verify_admin_password(u, pw):
@@ -1284,9 +1290,9 @@ def totp_enable():
     resp = make_response(jsonify({"ok": True, "recovery_codes": codes}))
     # the enrolling browser gets a fresh session under the new version
     resp.set_cookie(SESSION_COOKIE, sign_session(u), httponly=True, samesite="Strict",
-                    max_age=SESSION_TTL, path="/")
+                    max_age=SESSION_TTL, path="/", secure=_cookie_secure())
     resp.set_cookie(CSRF_COOKIE, pysecrets.token_urlsafe(24), httponly=False,
-                    samesite="Strict", max_age=SESSION_TTL, path="/")
+                    samesite="Strict", max_age=SESSION_TTL, path="/", secure=_cookie_secure())
     return resp
 
 @app.route("/api/2fa/disable", methods=["POST"])
@@ -1360,9 +1366,9 @@ def totp_disable():
     rate_unrecord(rl_key, reservation)
     resp = make_response(jsonify({"ok": True, "recovery_codes": codes}))
     resp.set_cookie(SESSION_COOKIE, sign_session(u), httponly=True, samesite="Strict",
-                    max_age=SESSION_TTL, path="/")
+                    max_age=SESSION_TTL, path="/", secure=_cookie_secure())
     resp.set_cookie(CSRF_COOKIE, pysecrets.token_urlsafe(24), httponly=False,
-                    samesite="Strict", max_age=SESSION_TTL, path="/")
+                    samesite="Strict", max_age=SESSION_TTL, path="/", secure=_cookie_secure())
     return resp
 
 @app.route("/api/password", methods=["POST"])
@@ -2005,7 +2011,8 @@ def api_help():
     _addr = HELP_ADDRESS or "http://<your-host>:8210"
     _addr_zh = _addr.replace("(LAN)", "（局域网）").replace("(tailnet)", "（尾网）").replace(" or ", " 或 ")
     _addr_en = _addr.replace("（局域网）", "(LAN)").replace("（尾网）", "(tailnet)").replace(" 或 ", " or ")
-    resp = Response((HELP_TEXT_ZH.replace("__OKEY_ADDRESS__", _addr_zh) if lang == "zh" else HELP_TEXT_EN.replace("__OKEY_ADDRESS__", _addr_en)).replace("__APP_VERSION__", APP_VERSION),
+    _pub = PUBLIC_HTTPS_URL or "https://<your-public-hostname>"
+    resp = Response((HELP_TEXT_ZH.replace("__OKEY_ADDRESS__", _addr_zh).replace("__OKEY_PUBLIC_HTTPS_URL__", _pub) if lang == "zh" else HELP_TEXT_EN.replace("__OKEY_ADDRESS__", _addr_en).replace("__OKEY_PUBLIC_HTTPS_URL__", _pub)).replace("__APP_VERSION__", APP_VERSION),
                     mimetype="text/plain; charset=utf-8")
     resp.headers["Content-Language"] = "zh-CN" if lang == "zh" else "en"
     resp.headers["Vary"] = "Accept-Language"
@@ -2020,6 +2027,7 @@ Language: default English; ?lang=zh / ?lang=en or Accept-Language: zh.
    Sets okey_session (HttpOnly) + okey_csrf cookies. Send X-CSRF-Token: <csrf> on every POST/PUT/PATCH/DELETE. Session 3h.
    GET /api/me -> {"user":..,"role":"admin"|"sub","needs_setup":false}
    Update reminder (admin only): disabled by default. Set UPDATE_CHECK_URL explicitly to enable; the server then checks at most once per 24h (3s timeout, silent on failure) and only shows a banner when a strictly newer version exists. It never downloads or upgrades anything. Current version: __APP_VERSION__.
+   Public HTTPS (optional, via reverse proxy/Tunnel): __OKEY_PUBLIC_HTTPS_URL__. This is separate from the LAN/tailnet address above and from PUBLIC_URL (the ntfy Click target). Session cookies carry Secure only when X-Forwarded-Proto: https; direct plain-HTTP login keeps working.
 
 2. Secrets: GET /api/secrets -> [{id,key_name,allowed_domains,inject_type,last_used,tokens:[...]}]
    Values are never returned here.
@@ -2070,6 +2078,7 @@ HELP_TEXT_ZH = """Okey - AI 调用说明
    响应设置 cookie: okey_session (HttpOnly) + okey_csrf (可读); 所有 POST/PUT/PATCH/DELETE 带 X-CSRF-Token: <csrf>; 会话 3 小时。
    GET /api/me -> {"user":..,"role":"admin"|"sub","needs_setup":false}
    更新提醒（仅管理员）：默认关闭。显式设置 UPDATE_CHECK_URL 后，服务端至多每 24 小时检查一次（3 秒超时，失败静默），仅当存在严格更高版本时显示横条；只提示，绝不下载或自动升级。当前版本：__APP_VERSION__。
+   公网 HTTPS（可选，经反向代理/Tunnel）：__OKEY_PUBLIC_HTTPS_URL__。它与上面的局域网/尾网地址、以及 ntfy 点击目标 PUBLIC_URL 互不相关、各自独立。仅当 X-Forwarded-Proto: https 时会话 Cookie 才带 Secure，明文直连登录不受影响。
 
 2. 密钥列表: GET /api/secrets -> [{id,key_name,allowed_domains,inject_type,last_used,tokens:[...]}]
    这里永不返回密钥值; 分账号连末 4 位也看不到。
