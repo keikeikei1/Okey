@@ -2479,6 +2479,46 @@ assert _bx_sec.index("cfAsk(_cmsg") < _bx_sec.index("await api('POST'")
 assert "cfsecret:'" in _bx_html
 print("BATCH L1 CONFIRM TESTS PASSED")
 
+# ---- L3: expiry badges (expired / <=30 soon / <=90 warn / >90 none / never none) ----
+_l3_html = c.get("/").data.decode()
+_l3_fn = _l3_html[_l3_html.index("function expWarn"):_l3_html.index("function tokBadge")]
+assert "st=='expired'" in _l3_fn and "expbadge bad" in _l3_fn
+assert "d>90" in _l3_fn and "d<=30" in _l3_fn and "expSoon" in _l3_fn
+assert "if(!t.expires_at)return ''" in _l3_fn
+assert "revoked" in _l3_fn and "rejected" in _l3_fn
+assert "expSoon:'" in _l3_html and "expSoon:'expires in {n}d'" in _l3_html
+assert ".expbadge.bad{" in _l3_html and ".expbadge.warn{" in _l3_html and ".expbadge.soon{" in _l3_html
+assert "function secExpBadge" in _l3_html
+_l3_mob = _l3_html[_l3_html.index("function mobStrip"):_l3_html.index("function tokRow")]
+assert "secExpBadge(x)" in _l3_mob
+_l3_ts = _l3_html[_l3_html.index("function tokState"):_l3_html.index("function secExpBadge")]
+assert "secExpBadge(x)" in _l3_ts
+# logic mirror of the JS thresholds (ceil days from expires_at, server epoch seconds)
+def _l3_badge(exp, now, status="active"):
+    if status in ("revoked", "rejected"):
+        return ""
+    if exp is None:
+        return ""
+    if status == "expired":
+        return "bad"
+    import math as _m
+    d = _m.ceil((exp - now) / 86400)
+    if d <= 0:
+        return ""
+    if d > 90:
+        return ""
+    return "soon" if d <= 30 else "warn"
+_now = 1700000000
+assert _l3_badge(_now - 10, _now, "expired") == "bad"
+assert _l3_badge(_now + 30 * 86400, _now) == "soon"
+assert _l3_badge(_now + 30 * 86400 + 3600, _now) == "warn"
+assert _l3_badge(_now + 90 * 86400, _now) == "warn"
+assert _l3_badge(_now + 91 * 86400, _now) == ""
+assert _l3_badge(None, _now) == ""
+assert _l3_badge(_now + 5 * 86400, _now, "revoked") == ""
+print("L3 EXP BADGE TESTS PASSED")
+
+
 print("FINAL ROUND TESTS PASSED")
 print("APPLY LOADFAIL TESTS PASSED")
 print("EXPIRY-UI CONFIRM TESTS PASSED")
