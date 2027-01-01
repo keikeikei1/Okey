@@ -1375,13 +1375,33 @@ def normalize_token_methods(raw):
     parts = [x.strip().upper() for x in raw.split(",") if x.strip()]
     if any(p not in _TOKEN_METHODS for p in parts): return None, "invalid token"
     return ",".join(dict.fromkeys(parts)), None
+_PATH_PCT_RE = re.compile(r"%([0-9A-Fa-f]{2})")
+def _token_path_prefix_ok(p):
+    # Single path口径 shared by save-side (normalize_token_paths) and request-side
+    # (_restricted_path_ok): a prefix that can be saved must be usable, and a
+    # prefix that is rejected at save time must be rejected at request time.
+    # Percent-encoding is rejected outright (any valid %XX, any case, incl.
+    # double-encoding forms such as %252e, plus bare/incomplete %), so no
+    # decoded '.', '/', '\\' or control char can ever sneak past upstream
+    # normalization; bare '%' is rejected too because a literal percent in a
+    # path must be sent as %25, which is itself rejected here by design.
+    if not p or len(p) > 200 or not p.startswith("/"):
+        return False
+    if ".." in p or "\\" in p or "..;" in p:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in p):
+        return False
+    if "%" in p:
+        return False
+    if not re.fullmatch(r"/[A-Za-z0-9._~!$&'()*+,;=:@{}/-]*", p):
+        return False
+    return True
 def normalize_token_paths(raw):
     if raw is None: return "", None
     if not isinstance(raw, str): return None, "invalid token"
     out = []
     for p in [x.strip() for x in raw.split(",") if x.strip()]:
-        if ".." in p or len(p) > 200 or not p.startswith("/") \
-                or not re.fullmatch(r"/[A-Za-z0-9._~!$&'()*+,;=:@%{}/-]*", p):
+        if not _token_path_prefix_ok(p):
             return None, "invalid token"
         if p not in out: out.append(p)
     joined = ",".join(out)
@@ -1397,13 +1417,25 @@ def _path_allowed(path, raw):
     return False
 def _restricted_path_ok(raw_path, url, allowed):
     raw_path = raw_path or "/"
-    if unquote(raw_path) != raw_path:
-        return False  # percent-encoded path could be decoded/normalized by upstream
+    # Request side uses the SAME口径 as save side: any '%' (valid %XX any case,
+    # double-encoded, bare or incomplete) is rejected, so an encoded '.', '/',
+    # '\\' or control char can never be decoded/normalized by upstream into a
+    # different path than the one checked here.
+    if "%" in raw_path:
+        return False
     if "\\" in raw_path or "..;" in raw_path or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path):
         return False  # WHATWG/servlet normalizers treat \ as / and drop ;params after ..
+    # Every stored prefix must itself satisfy the save口径; legacy rows saved
+    # under the old loose口径 (containing '%' etc.) fail closed here.
+    for _p in (allowed or "").split(","):
+        _p = _p.strip()
+        if _p and not _token_path_prefix_ok(_p):
+            return False
     try:
         norm = httpx.URL(url).path or "/"
     except Exception:
+        return False
+    if "%" in norm or "\\" in norm:
         return False
     return _path_allowed(norm, allowed)
 

@@ -2430,6 +2430,32 @@ assert _cf_html.index("prompt(I[lang].copyfail,t)") < _cf_html.index("newTok[k].
 assert _cf_html.index("newTok[k].copied=true") < _cf_html.index("toast(I[lang].copied)")
 assert "prompt(I[lang].copy,t)" not in _cf_html
 print("COPYFIX FALLBACK TESTS PASSED")
+# ---- M4: save-side and request-side share one path口径 (no '%' either side) ----
+for _bad_save in ("/files/%20report", "/files/%2e%2e/admin", "/files/%2E%2E/admin",
+                  "/files/%2fetc", "/files/%2Fetc", "/files/%252e%252e/admin",
+                  "/files/100%done", "/files/%zz", "/files/%2", "/files/a%2Fb",
+                  "/files/%5cadmin", "/files/%5Cadmin", "/files/%00x",
+                  "/api/../admin", "/api/..;/admin", "/files/%41bc"):
+    assert m.normalize_token_paths(_bad_save) == (None, "invalid token"), _bad_save
+for _good_save in ("/api/v1/chat/completions", "/emails", "/files/report-2027_final", "/a-b_c.d~e"):
+    assert m.normalize_token_paths(_good_save) == (_good_save, None), _good_save
+assert m._restricted_path_ok("/api/v1/chat/completions", "https://example.com/api/v1/chat/completions", "/api/v1/chat/completions") is True
+for _bad_req in ("/api/v1/chat/completions/%2e%2e/admin", "/api/v1/chat/completions/%2E%2E/admin",
+                 "/api/v1/chat/completions/%252e%252e/admin", "/api/v1/chat/completions/100%done",
+                 "/api/v1/chat/completions/%zz", "/api/v1/chat/completions/%2",
+                 "/api/v1/chat/completions/%41", "/api/v1/chat/completions/%00x",
+                 "/api/v1/chat/completions/%5cadmin", "/api/v1/chat/completions/a%2fb"):
+    assert m._restricted_path_ok(_bad_req, "https://example.com" + _bad_req, "/api/v1/chat/completions") is False, _bad_req
+# legacy stored prefix containing '%' fails closed even for a clean request path
+assert m._restricted_path_ok("/files/%20report", "https://example.com/files/report", "/files/%20report") is False
+assert m._restricted_path_ok("/files/report", "https://example.com/files/report", "/files/%20report") is False
+# save-side API agrees with the shared口径 (use the tail session _fc/_FH/_fsid2)
+_FH = {"X-CSRF-Token": _fc.get_cookie("okey_csrf").value}
+assert _fc.post(f"/api/secrets/{_fsid2}/tokens", json={"name":"m4bad","allowed_paths":"/files/%20report"}, headers=_FH).status_code == 400
+_r = _fc.post(f"/api/secrets/{_fsid2}/tokens", json={"name":"m4ok","expires_in_days":7,"allowed_methods":"POST","allowed_paths":"/files/report-2027_final"}, headers=_FH)
+assert _r.status_code == 200, _r.data
+assert _fc.patch(f"/api/tokens/{_r.get_json()['token_id']}", json={"allowed_paths":"/files/%2e%2e/admin"}, headers=_FH).status_code == 400
+print("M4 PATH PCT TESTS PASSED")
 print("FINAL ROUND TESTS PASSED")
 print("APPLY LOADFAIL TESTS PASSED")
 print("EXPIRY-UI CONFIRM TESTS PASSED")
