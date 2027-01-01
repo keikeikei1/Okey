@@ -660,7 +660,7 @@ assert {"invalid allowed_domains", "wildcard too broad", "invalid inject_name", 
 _compose = open(os.path.join(os.path.dirname(__file__), "compose.yaml"), encoding="utf-8").read()
 _readme = open(os.path.join(os.path.dirname(__file__), "README.md"), encoding="utf-8").read()
 assert "NTFY_URL:" in _compose and "PUBLIC_URL:" in _compose
-assert "`NTFY_URL`（默认空=关闭）" in _readme
+assert "`NTFY_URL`（默认空=关闭；生产在 compose 里显式设置）" in _readme
 assert "rm -rf" not in _readme
 
 # revoke token
@@ -2456,6 +2456,29 @@ _r = _fc.post(f"/api/secrets/{_fsid2}/tokens", json={"name":"m4ok","expires_in_d
 assert _r.status_code == 200, _r.data
 assert _fc.patch(f"/api/tokens/{_r.get_json()['token_id']}", json={"allowed_paths":"/files/%2e%2e/admin"}, headers=_FH).status_code == 400
 print("M4 PATH PCT TESTS PASSED")
+
+# ---- BATCH M5/L1: de-hardcode + summary confirms (renew/gen/edit/secret) ----
+_bx_html = c.get("/").data.decode()
+_bx_renew = _bx_html[_bx_html.index("async function renewTok"):_bx_html.index("async function purgeStale")]
+assert "cfAsk(I[lang].cfrenew" in _bx_renew
+assert _bx_renew.index("cfAsk(I[lang].cfrenew") < _bx_renew.index("await api('PATCH'")
+assert "_nd" in _bx_renew and "Math.min(3650,Math.max(0,_l)+30)" in _bx_renew
+assert "cfrenew:'" in _bx_html and "cfrenew:'Extend by 30 days?" in _bx_html
+_bx_gen = _bx_html[_bx_html.index("async function createTokSave"):_bx_html.index("async function renameSave")]
+assert "cfAsk(I[lang].cfgen" in _bx_gen
+assert _bx_gen.index("cfAsk(I[lang].cfgen") < _bx_gen.index("await api('POST'")
+assert "cfgen:'" in _bx_html and "cfgen:'Create a new token?" in _bx_html
+_bx_save = _bx_html[_bx_html.index("async function saveTok"):_bx_html.index("async function renewTok")]
+assert "cfAsk(I[lang].cfedittok" in _bx_save
+assert "if(!_shorten)" in _bx_save and "confirm_shorten=true" in _bx_save
+assert _bx_save.index("cfAsk(I[lang].cfedittok") < _bx_save.index("await api('PATCH'")
+assert "cfedittok:'" in _bx_html
+_bx_sec = _bx_html[_bx_html.index("async function addSecret"):_bx_html.index("async function delSecret")]
+assert "cfAsk(_cmsg" in _bx_sec and "cfsecret" in _bx_sec
+assert _bx_sec.index("cfAsk(_cmsg") < _bx_sec.index("await api('POST'")
+assert "cfsecret:'" in _bx_html
+print("BATCH L1 CONFIRM TESTS PASSED")
+
 print("FINAL ROUND TESTS PASSED")
 print("APPLY LOADFAIL TESTS PASSED")
 print("EXPIRY-UI CONFIRM TESTS PASSED")
