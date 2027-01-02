@@ -3652,6 +3652,7 @@ main{padding-top:28px}
 <dialog id="t2dlg" aria-labelledby="t2-title">
 <h3 id="t2-title" data-i="totpTitle"></h3>
 <div id="t2body"></div>
+<p id="t2err" class="logerror" role="alert" style="display:none"></p>
 <div class="dlgbtns"><button class="ghost" onclick="t2TryClose()" data-i="cancel"></button></div>
 </dialog>
 <dialog id="cfdlg" aria-labelledby="cf-title">
@@ -3708,36 +3709,37 @@ async function api(m,path,body){let r=await fetch(path,{method:m,headers:{'Conte
   if(hasUncopiedTok())toast(I[lang].tokexpire);else location.reload()}
  let d=await r.json().catch(()=>({})); if(!r.ok)throw d.error||r.status; return d}
 let authBusy=false;let totpEnabled=false;
-function t2Open(html){document.getElementById('t2body').innerHTML=html;let d=document.getElementById('t2dlg');if(!d.open)d.showModal()}
+function t2Open(html){document.getElementById('t2body').innerHTML=html;let _e=document.getElementById('t2err');if(_e){_e.textContent='';_e.style.display='none'}let d=document.getElementById('t2dlg');if(!d.open)d.showModal();let _f=document.querySelector('#t2body input');if(_f)_f.focus()}
 function t2Close(){_t2Saved=true;let d=document.getElementById('t2dlg');if(d.open)d.close()}
+function t2Err(e){let _e=document.getElementById('t2err');let _m=errorText(e);if(_e){_e.textContent=_m;_e.style.display='block'}else toast(_m)}
 (function(){let d=document.getElementById('t2dlg');if(d){d.addEventListener('cancel',function(e){if(!_t2Saved){e.preventDefault();t2TryClose()}});d.addEventListener('click',function(e){if(e.target===d&&!_t2Saved){e.preventDefault();t2TryClose()}})}})();
 async function totpSettings(){if(role!='admin')return;_t2Saved=true;
  let st;try{st=await api('GET','/api/2fa/status')}catch(e){toast(errorText(e));return}
  let body=I[lang].totpEnabledNote+'<br><br>';
- if(st.enabled){body+='<b>'+I[lang].totpOn+'</b> · '+I[lang].totpLeft.replace('{n}',st.recovery_left)+'<br><br><input id="t2pw" type="password" class="tin" autocomplete="current-password" placeholder="'+I[lang].totpPwPh+'"><input id="t2code" class="tin" inputmode="text" autocomplete="one-time-code" placeholder="123456"><br><br><button class="ghost" onclick="totpAction(true,this)">'+I[lang].totpRegen+'</button> <button class="ghost" onclick="totpBegin()">'+I[lang].totpRebind+'</button> <button class="danger" onclick="totpAction(false,this)">'+I[lang].totpDisable+'</button><div id="t2setup"></div>'}
+ if(st.enabled){body+='<b>'+I[lang].totpOn+'</b> · '+I[lang].totpLeft.replace('{n}',st.recovery_left)+'<br><br><input id="t2pw" type="password" class="tin" autocomplete="current-password" placeholder="'+I[lang].totpPwPh+'"><input id="t2code" class="tin" inputmode="numeric" autocomplete="one-time-code" placeholder="123456"><br><br><button class="ghost" onclick="totpAction(true,this)">'+I[lang].totpRegen+'</button> <button class="ghost" onclick="totpBegin()">'+I[lang].totpRebind+'</button> <button class="danger" onclick="totpAction(false,this)">'+I[lang].totpDisable+'</button><div id="t2setup"></div>'}
  else{body+='<input id="t2pwsetup" type="password" class="tin" autocomplete="current-password" placeholder="'+I[lang].totpPwSetup+'"><br><br><button class="primary" onclick="totpBegin()">'+I[lang].totpBegin+'</button><div id="t2setup"></div>'}
  t2Open(body)}
 async function totpBegin(){try{let pw=document.getElementById('t2pwsetup')||document.getElementById('t2pw');let d=await api('POST','/api/2fa/setup',{password:pw?pw.value:'',code:(document.getElementById('t2code')||{}).value||''});
  let h='<br>'+(d.qr?'<img src="'+d.qr+'" style="max-width:220px">':'')+'<br><small>'+I[lang].totpManual+'<br><code>'+esc(d.secret)+'</code></small><br><input id="t2code2" class="tin" inputmode="text" autocomplete="one-time-code" placeholder="123456"><br><br><button class="primary" onclick="totpEnable()">'+I[lang].totpEnableBtn+'</button>';
- document.getElementById('t2setup').innerHTML=h}catch(e){toast(errorText(e))}}
+ document.getElementById('t2setup').innerHTML=h}catch(e){t2Err(e)}}
 async function totpEnable(){let c=document.getElementById('t2code2')||document.getElementById('t2code');let pw=document.getElementById('t2pwsetup')||document.getElementById('t2pw');try{let d=await api('POST','/api/2fa/enable',{code:c.value.trim(),password:pw?pw.value:''});
- t2Close();totpEnabled=true;showRecovery(d.recovery_codes);applyAuth()}catch(e){toast(errorText(e))}}
+ t2Close();totpEnabled=true;showRecovery(d.recovery_codes);applyAuth()}catch(e){t2Err(e)}}
 let _t2Saved=true;
 function showRecovery(codes){if(!codes)return;_t2Saved=false;let txt=codes.join('\n');
  let h='<b>'+I[lang].totpSaved+'</b><br><br><code style="white-space:pre-wrap">'+esc(txt)+'</code><br><br><button class="ghost" id="t2copy" data-t="'+esc(txt)+'" onclick="copyText(this)">'+I[lang].copy+'</button> <a class="ghost" download="okey-recovery-codes.txt" href="data:text/plain;charset=utf-8,'+encodeURIComponent(txt)+'">'+I[lang].totpDownload+'</a><br><br><label class="toggle"><input type="checkbox" id="t2savedok" onchange="_t2Saved=this.checked"> <span>'+I[lang].totpSavedOk+'</span></label>';
- t2Open(h)}
+ t2Open(h+'<br><br><button class="primary" id="t2done" onclick="_t2Saved=true;t2Close()">'+I[lang].mksaved+'</button>');let _cb=document.getElementById('t2savedok');if(_cb)_cb.focus()}
 async function t2TryClose(){if(!_t2Saved&&!await cfAsk(I[lang].totpUnsaved,'',I[lang].totpClose))return;_t2Saved=true;t2Close()}
 async function totpAction(regen,btn){let pw=document.getElementById('t2pw'),c=document.getElementById('t2code');if(!pw||!c)return;
  if(!await cfAsk(regen?I[lang].cfTotpRegen:I[lang].cfTotpOff,'',regen?I[lang].totpRegen:I[lang].totpDisable))return;
  let _btns=document.querySelectorAll('#t2dlg button');_btns.forEach(b=>b.disabled=true);
  try{let d=await api('POST','/api/2fa/disable',{password:pw.value,code:c.value.trim(),regenerate:regen});
- pw.value='';c.value='';t2Close();if(regen){showRecovery(d.recovery_codes)}else{totpEnabled=false;applyAuth();toast(I[lang].totpOff)}}catch(e){toast(errorText(e));_btns.forEach(b=>b.disabled=false)}}
+ pw.value='';c.value='';t2Close();if(regen){showRecovery(d.recovery_codes)}else{totpEnabled=false;applyAuth();toast(I[lang].totpOff)}}catch(e){t2Err(e);_btns.forEach(b=>b.disabled=false)}}
 async function login(){if(authBusy)return;authBusy=true;let b=document.getElementById('loginbtn');b.disabled=true;lerr.textContent='';
  try{let _r=await api('POST','/api/login',{username:u.value,password:p.value});
   if(_r&&_r.need_2fa){show2fa();return}
   await show()}catch(e){lerr.textContent=errorText(e)}finally{b.disabled=false;authBusy=false}}
 function show2fa(){let f=document.getElementById('loginform');if(!f)return;
- f.innerHTML='<div class="authsub">'+I[lang].totpTitle+'</div><input id="totpcode" class="tin" inputmode="text" autocomplete="one-time-code" placeholder="123456"><div class="authsub">'+I[lang].totpHint+'</div><button class="primary" id="totpbtn" onclick="submit2fa()">'+I[lang].totpVerify+'</button><button class="ghost" onclick="location.reload()">'+I[lang].totpBack+'</button>';
+ f.innerHTML='<div class="authsub">'+I[lang].totpTitle+'</div><input id="totpcode" class="tin" inputmode="numeric" autocomplete="one-time-code" placeholder="123456"><div class="authsub">'+I[lang].totpHint+'</div><button class="primary" id="totpbtn" onclick="submit2fa()">'+I[lang].totpVerify+'</button><button class="ghost" onclick="location.reload()">'+I[lang].totpBack+'</button>';
  let _c=document.getElementById('totpcode');if(_c){_c.focus();_c.addEventListener('keydown',e=>{if(e.key==='Enter')submit2fa()})}}
 async function submit2fa(){let c=document.getElementById('totpcode');if(!c||authBusy)return;authBusy=true;let b=document.getElementById('totpbtn');if(b)b.disabled=true;lerr.textContent='';
  try{await api('POST','/api/login/2fa',{code:c.value.trim()});location.reload()}catch(e){lerr.textContent=errorText(e)}finally{b.disabled=false;authBusy=false}}
@@ -4048,7 +4050,7 @@ function cfAsk(msg,target,oklabel){return new Promise(res=>{cfResolve=res;
  let m=document.getElementById('cfmsg');m.textContent=msg;
  if(target){let b=document.createElement('b');b.textContent=' '+target;m.appendChild(b)}
  let ok=document.getElementById('cfok');ok.textContent=oklabel||I[lang].del;
- document.getElementById('cfdlg').showModal();document.getElementById('cfcancel').focus()})}
+ let _cf=document.getElementById('cfdlg');if(!_cf.open)_cf.showModal();document.getElementById('cfcancel').focus()})}
 function cfDone(v){let d=document.getElementById('cfdlg');if(d.open)d.close();if(cfResolve){let r=cfResolve;cfResolve=null;r(v)}}
 document.getElementById('cfok').addEventListener('click',()=>cfDone(true));
 document.getElementById('cfcancel').addEventListener('click',()=>cfDone(false));

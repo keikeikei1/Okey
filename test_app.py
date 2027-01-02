@@ -2262,8 +2262,8 @@ assert _r.status_code == 401, "S1: backup recovery codes must not revive after i
 # QR fallback + CSP + mobile input attrs (source assertions)
 _src = pathlib.Path("app.py").read_text(encoding="utf-8")
 assert "img-src 'self' data:" in _src
-assert 'inputmode="numeric"' not in _src
-assert 'inputmode="text"' in _src
+assert 'id="totpcode" class="tin" inputmode="numeric"' in _src  # login 2fa: numeric pad (hint offers recovery code)
+assert 'id="t2code2" class="tin" inputmode="text"' in _src  # enable-confirm keeps letter keyboard for recovery codes
 assert "totpManual" in _src and "esc(d.secret)" in _src
 assert "t2TryClose" in _src and "totpUnsaved" in _src
 assert "_t2Saved" in _src
@@ -2796,6 +2796,15 @@ print("FIXALL M5 TOTP-CONFIRM TESTS PASSED")
 # RECfix: business 401s from 2fa mgmt must not full-reload (was: click regen -> refresh, codes hidden)
 assert "/api/2fa/disable" in _fx_html and "/api/2fa/enable" in _fx_html and "/api/2fa/setup" in _fx_html.split("async function api(")[1].split("let d=")[0]
 print("RECFIX 2FA-401-NORELOAD TESTS PASSED")
+# 2FAUI check: in-dialog error slot, numeric keyboards, recovery done-button, cfAsk re-entry guard
+assert 'id="t2err"' in _fx_html and "function t2Err(" in _fx_html
+assert _fx_html.count("t2Err(e)") >= 3
+assert 'id="totpcode" class="tin" inputmode="numeric"' in _fx_html
+assert 'id="t2code" class="tin" inputmode="numeric"' in _fx_html
+assert 'id="t2code2" class="tin" inputmode="text"' in _fx_html
+assert 'id="t2done"' in _fx_html and "_cb.focus()" in _fx_html
+assert "if(!_cf.open)_cf.showModal()" in _fx_html
+print("2FAUI DIALOG-ERR/KEYBOARD/RECOVERY-DONE TESTS PASSED")
 # --- M6/L2: atomic consume helper used by disable(regen) and setup re-bind ---
 assert "def _consume_totp_factor(" in _fx_src and "def _match_recovery_hash(" in _fx_src
 assert "_consume_totp_factor(c, u, trow, step, code, _rec_h)" in _fx_src
