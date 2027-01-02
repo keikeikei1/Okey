@@ -242,3 +242,12 @@ rewrites the peer address, so fill the allowlist for your actual
 topology and never allowlist ordinary client addresses. Once exposed
 publicly, enable two-step verification for the admin account right
 away (see the section above).
+
+## 捐赠 / Donate
+Okey 免费使用。如果它对你有帮助，欢迎自愿捐赠支持后续开发：
+[PayPal.Me/kk126777](https://paypal.me/kk126777)。捐赠完全自愿，
+不影响任何功能使用。
+Okey is free to use. If it helps you, voluntary donations to support
+further development are welcome:
+[PayPal.Me/kk126777](https://paypal.me/kk126777). Donations are
+entirely optional and do not affect any functionality.
