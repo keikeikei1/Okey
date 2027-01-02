@@ -51,6 +51,24 @@ DUMMY_HASH = ph.hash("dummy-password-for-timing")
 MAX_PW_LEN = 256
 SESSION_COOKIE = "okey_session"
 CSRF_COOKIE = "okey_csrf"
+def _client_ip():
+    # Effective client IP for rate-limit keys, security alerts and audit
+    # last_ip. The immediate peer (request.remote_addr) decides trust: only
+    # when it is allowlisted via OKEY_TRUSTED_PROXIES may the CF-Connecting-IP
+    # header (set by Cloudflare at the edge) be believed, and only if it
+    # parses as a valid IP; anything else falls back to the peer itself.
+    # X-Forwarded-For is never trusted. Direct LAN/tailnet behaviour is
+    # unchanged (peer not allowlisted -> peer address).
+    peer = request.remote_addr or ""
+    if peer in TRUSTED_PROXIES:
+        cf = (request.headers.get("CF-Connecting-IP", "") or "").strip()
+        if cf:
+            try:
+                ipaddress.ip_address(cf)
+                return cf
+            except ValueError:
+                pass
+    return peer
 def _cookie_secure():
     # Fail closed by default: Docker port publishing rewrites the peer
     # address, so a forwarded proto is trusted only when the immediate
@@ -876,7 +894,7 @@ def auth_response(username, extra=None, ver=None):
 def setup():
     # First-run only: whoever registers first becomes the admin.
     # Once any user exists this endpoint is closed for good.
-    if not rate_ok("setup:"+request.remote_addr, 10, 300): return err("too many attempts", 429)
+    if not rate_ok("setup:"+_client_ip(), 10, 300): return err("too many attempts", 429)
     # JSON (paste hex) or multipart form (upload .key file) both accepted.
     if request.files or request.form:
         d = {k: request.form.get(k) for k in ("username", "password", "confirm_password", "master_key")}
@@ -951,7 +969,8 @@ def setup():
 @app.route("/api/login", methods=["POST"])
 def login():
     d = request.get_json(silent=True) or {}
-    ip_key = "login-ip:" + (request.remote_addr or "")
+    _cip = _client_ip()
+    ip_key = "login-ip:" + _cip
     if not isinstance(d, dict) or not isinstance(d.get("username"), str) or not isinstance(d.get("password"), str):
         # malformed bodies/non-str fields must not bypass the IP login limit
         if not rate_ok(ip_key, 30, 300): return err("too many attempts", 429)
@@ -960,10 +979,10 @@ def login():
     if not _utf8_ok(username) or not _utf8_ok(d["password"]):
         if not rate_ok(ip_key, 30, 300): return err("too many attempts", 429)
         audit(username[:64] if _utf8_ok(username) else "unknown", "login_failed")
-        _note_security_event("login:" + (request.remote_addr or ""), 5, 300,
-                             f"IP {request.remote_addr or ''} 5 分钟内登录失败 ≥5 次")
+        _note_security_event("login:" + _cip, 5, 300,
+                             f"IP {_cip} 5 分钟内登录失败 ≥5 次")
         return err("invalid credentials", 401)
-    acct_key = "login:" + (request.remote_addr or "") + ":" + username[:64]
+    acct_key = "login:" + _cip + ":" + username[:64]
     # Reserve atomically before verifying; success un-records, so only
     # failures count but concurrent failures cannot overshoot the limit.
     reservation = rate_reserve([(acct_key, 10), (ip_key, 30)], 300)
@@ -971,8 +990,8 @@ def login():
         return err("too many attempts", 429)
     if len(d["password"]) > MAX_PW_LEN:
         audit(username[:64] or "unknown", "login_failed")
-        _note_security_event("login:" + (request.remote_addr or ""), 5, 300,
-                             f"IP {request.remote_addr or ''} 5 分钟内登录失败 ≥5 次（最后账号：{username[:32]}）")
+        _note_security_event("login:" + _cip, 5, 300,
+                             f"IP {_cip} 5 分钟内登录失败 ≥5 次（最后账号：{username[:32]}）")
         return err("invalid credentials", 401)
     c = db(); row = c.execute("SELECT pw_hash,session_version FROM users WHERE username=?", (username,)).fetchone(); c.close()
     try:
@@ -980,8 +999,8 @@ def login():
         if not row: raise VerifyMismatchError()
     except Exception:
         audit(username[:64] or "unknown", "login_failed")
-        _note_security_event("login:" + (request.remote_addr or ""), 5, 300,
-                             f"IP {request.remote_addr or ''} 5 分钟内登录失败 ≥5 次（最后账号：{username[:32]}）")
+        _note_security_event("login:" + _cip, 5, 300,
+                             f"IP {_cip} 5 分钟内登录失败 ≥5 次（最后账号：{username[:32]}）")
         return err("invalid credentials", 401)
     rate_unrecord(acct_key, reservation); rate_unrecord(ip_key, reservation)
     if not audit(username, "login"):
@@ -1029,6 +1048,26 @@ def _parse_version(s):
     return tuple(int(p) for p in parts)
 
 _update_cache = {"checked_at": 0, "checked_mono": None, "latest": None}
+_UPDATE_STATE_FILE = os.path.join(DATA_DIR, "update-check.json")
+def _load_update_state():
+    # Persist checked_at across restarts (0600) so a restart does not reset
+    # the >=24h outbound window. Corrupt/missing state simply means "due".
+    try:
+        with open(_UPDATE_STATE_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        ts = int(d.get("checked_at") or 0)
+        if ts > 0:
+            _update_cache["checked_at"] = ts
+    except Exception:
+        pass
+def _save_update_state():
+    try:
+        fd = os.open(_UPDATE_STATE_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"checked_at": int(_update_cache["checked_at"])}, f)
+    except Exception:
+        pass
+_load_update_state()
 _update_lock = threading.Lock()
 
 def _fetch_latest_version():
@@ -1048,8 +1087,15 @@ def _fetch_latest_version():
         if previous is not None and now_mono - previous < UPDATE_CHECK_INTERVAL_SECONDS:
             return _update_cache["latest"], _update_cache["checked_at"]
         now = time.time()
+        if previous is None and _update_cache["checked_at"] and now - _update_cache["checked_at"] < UPDATE_CHECK_INTERVAL_SECONDS:
+            # Restored from disk after a restart: still inside the 24h
+            # window, so re-arm the in-memory mono marker without any
+            # outbound request (latest version re-checks next window).
+            _update_cache["checked_mono"] = now_mono
+            return _update_cache["latest"], _update_cache["checked_at"]
         _update_cache["checked_at"] = now
         _update_cache["checked_mono"] = now_mono  # reserve the window before outbound I/O
+        _save_update_state()
         latest = None
         try:
             resp = httpx.get(url, timeout=3.0, proxy=UPSTREAM_PROXY or None, trust_env=False,
@@ -1095,8 +1141,9 @@ def login_2fa():
     if not isinstance(d, dict) or not isinstance(d.get("code"), str):
         return err("invalid code", 401)
     code = d["code"].strip().replace("-", "").replace(" ", "").upper()
-    acct_key = "login2fa:" + (request.remote_addr or "") + ":" + username[:64]
-    ip_key = "login2fa-ip:" + (request.remote_addr or "")
+    _cip = _client_ip()
+    acct_key = "login2fa:" + _cip + ":" + username[:64]
+    ip_key = "login2fa-ip:" + _cip
     reservation = rate_reserve([(acct_key, 10), (ip_key, 30)], 300)
     if not reservation: return err("too many attempts", 429)
     row = _totp_row(username)
@@ -1149,14 +1196,45 @@ def login_2fa():
                     c.close()
     if not ok:
         audit(username[:64], "login_2fa_failed")
-        _note_security_event("login2fa:" + (request.remote_addr or ""), 5, 300,
-                             f"IP {request.remote_addr or ''} 两步验证失败 ≥5 次（账号：{username[:32]}）")
+        _note_security_event("login2fa:" + _cip, 5, 300,
+                             f"IP {_cip} 两步验证失败 ≥5 次（账号：{username[:32]}）")
         return err("invalid code", 401)
     rate_unrecord(acct_key, reservation); rate_unrecord(ip_key, reservation)
     resp = auth_response(username)
     resp.delete_cookie(TOTP_COOKIE, path="/", secure=_cookie_secure())
     return resp
 
+def _consume_totp_factor(c, u, trow, step, code, rec_h=None):
+    # Atomically consume ONE second factor inside the caller's write
+    # transaction (BEGIN IMMEDIATE already held). Returns True only when
+    # exactly one consumption landed: a TOTP step advances via
+    # WHERE last_used_step<step, or a recovery-code hash flips used=1.
+    # Any race (same code/step consumed concurrently) yields rowcount 0
+    # and the caller must roll back without side effects.
+    if step is not None:
+        cur = c.execute("UPDATE totp_secrets SET last_used_step=? WHERE username=? AND last_used_step<?",
+                        (step, u, step))
+        return cur.rowcount == 1
+    if rec_h is not None:
+        cur = c.execute("UPDATE totp_recovery SET used=1 WHERE username=? AND code_hash=? AND used=0",
+                        (u, rec_h))
+        return cur.rowcount == 1
+    return False
+def _match_recovery_hash(c, u, code):
+    # Argon2-verify a recovery code against the unused hashes; return the
+    # matching code_hash or None. Read-only; consumption happens in-txn.
+    try:
+        hashes = [r[0] for r in c.execute(
+            "SELECT code_hash FROM totp_recovery WHERE username=? AND used=0", (u,)).fetchall()]
+    except Exception:
+        return None
+    for h in hashes:
+        try:
+            argon_verify(h, code)
+            return h
+        except Exception:
+            continue
+    return None
 def _verify_admin_password(u, pw):
     if not isinstance(pw, str) or len(pw) > MAX_PW_LEN: return False
     c = db(); row = c.execute("SELECT pw_hash FROM users WHERE username=?", (u,)).fetchone(); c.close()
@@ -1190,23 +1268,21 @@ def totp_setup():
     if not isinstance(d, dict) or not _verify_admin_password(u, d.get("password")):
         return err("invalid credentials", 401)
     _existing = _totp_row(u)
+    _setup_step = None; _setup_rec_h = None
     if _existing and _existing["enabled"]:
         _code = str(d.get("code") or "").strip().replace("-", "").replace(" ", "").upper()
         _ok = False
         if re.fullmatch(r"[0-9]{6}", _code):
-            _step = _totp_match(_totp_decrypt(_existing), _code)
-            _ok = _step is not None and _step > _existing["last_used_step"]
+            _st = _totp_match(_totp_decrypt(_existing), _code)
+            if _st is not None and _st > _existing["last_used_step"]:
+                _setup_step = _st; _ok = True
         if not _ok and len(_code) == 10 and _code.isalnum():
             _c = db()
             try:
-                _hashes = [r[0] for r in _c.execute("SELECT code_hash FROM totp_recovery WHERE username=? AND used=0", (u,)).fetchall()]
+                _setup_rec_h = _match_recovery_hash(_c, u, _code)
             finally:
                 _c.close()
-            for _h in _hashes:
-                try:
-                    argon_verify(_h, _code); _ok = True; break
-                except Exception:
-                    continue
+            _ok = _setup_rec_h is not None
         if not _ok:
             return err("invalid code", 401)
     secret = os.urandom(20)
@@ -1218,6 +1294,13 @@ def totp_setup():
         # Pending enrollment lives apart from the live secret: starting a
         # re-bind must not disable an already-enabled 2FA. The live row is
         # replaced only in /api/2fa/enable after a correct code.
+        # Re-bind proof consumes the old factor atomically in this same
+        # write txn (single use): a replayed code/step fails here and the
+        # whole setup rolls back. The live enabled row is NOT replaced
+        # here (enable does that), only its consumption marker advances.
+        if _existing and _existing["enabled"]:
+            if not _consume_totp_factor(c, u, _existing, _setup_step, _code, _setup_rec_h):
+                c.rollback(); return err("invalid code", 401)
         c.execute("""INSERT INTO totp_pending(username,secret_nonce,secret_ct,created)
                      VALUES(?,?,?,?)
                      ON CONFLICT(username) DO UPDATE SET secret_nonce=excluded.secret_nonce,
@@ -1307,7 +1390,7 @@ def totp_disable():
     if not isinstance(d, dict) or not isinstance(d.get("password"), str)             or not isinstance(d.get("code"), str):
         return err("invalid request", 400)
     if len(d["password"]) > MAX_PW_LEN: return err("invalid request", 400)
-    rl_key = "totpdisable:" + (request.remote_addr or "") + ":" + u
+    rl_key = "totpdisable:" + _client_ip() + ":" + u
     reservation = rate_reserve([(rl_key, 10)], 300)
     if not reservation: return err("too many attempts", 429)
     c = db(); row = c.execute("SELECT pw_hash FROM users WHERE username=?", (u,)).fetchone(); c.close()
@@ -1320,38 +1403,28 @@ def totp_disable():
     if not trow or not trow["enabled"]: return err("2fa not enabled", 400)
     code = d["code"].strip().replace("-", "").replace(" ", "").upper()
     step = _totp_match(_totp_decrypt(trow), code) if re.fullmatch(r"[0-9]{6}", code) else None
-    _rec_ok = False
+    _rec_h = None
     if step is None and len(code) == 10 and code.isalnum():
         _c = db()
         try:
-            _hashes = [r[0] for r in _c.execute("SELECT code_hash FROM totp_recovery WHERE username=? AND used=0", (u,)).fetchall()]
+            _rec_h = _match_recovery_hash(_c, u, code)
         finally:
             _c.close()
-        for _h in _hashes:
-            try:
-                argon_verify(_h, code); _rec_ok = True; break
-            except Exception:
-                continue
-    if (step is None and not _rec_ok) or (step is not None and step <= trow["last_used_step"]):
+    if (step is None and _rec_h is None) or (step is not None and step <= trow["last_used_step"]):
         audit(u, "totp_disable_failed")
         return err("invalid code", 401)
     regenerate = bool(d.get("regenerate"))
-    codes = _new_recovery_codes() if regenerate else []
+    # Consume FIRST inside the write txn, generate only on success: if a
+    # concurrent request consumed the same factor, rowcount is 0, we roll
+    # back and no new recovery codes are ever issued for a replay.
+    codes = []
     c = db()
     try:
         c.execute("BEGIN IMMEDIATE")
-        if _rec_ok:
-            _hs = [r[0] for r in c.execute("SELECT code_hash FROM totp_recovery WHERE username=? AND used=0", (u,)).fetchall()]
-            for _h in _hs:
-                try:
-                    argon_verify(_h, code)
-                except Exception:
-                    continue
-                c.execute("UPDATE totp_recovery SET used=1 WHERE username=? AND code_hash=? AND used=0", (u, _h)); break
+        if not _consume_totp_factor(c, u, trow, step, code, _rec_h):
+            c.rollback(); audit(u, "totp_disable_failed"); return err("invalid code", 401)
         if regenerate:
-            cur = c.execute("UPDATE totp_secrets SET last_used_step=? WHERE username=?", (step if step is not None else trow["last_used_step"], u))
-            if cur.rowcount != 1:
-                c.rollback(); return err("invalid code", 401)
+            codes = _new_recovery_codes()
             _store_recovery_codes(c, u, codes)
             action = "totp_recovery_regenerated"
         else:
@@ -1385,7 +1458,7 @@ def change_pw():
     if len(d["new_password"]) > MAX_PW_LEN or len(d["old_password"]) > MAX_PW_LEN: return err("password too long")
     if not _utf8_ok(d["new_password"]) or not _utf8_ok(d["old_password"]): return err("invalid password")
     # failed old-password guesses are rate-limited per user+IP and audited
-    rl_key = "pwchange:" + (request.remote_addr or "") + ":" + u
+    rl_key = "pwchange:" + _client_ip() + ":" + u
     reservation = rate_reserve([(rl_key, 10)], 300)
     if not reservation: return err("too many attempts", 429)
     c = db(); row = c.execute("SELECT pw_hash,session_version FROM users WHERE username=?", (u,)).fetchone()
@@ -1721,6 +1794,10 @@ def token_rename(tid):
             _is_shorten = True
     if _is_shorten and d.get("confirm_shorten") is not True:
         c.close(); return err("shortening expiry requires confirmation", 400)
+    if not sets:
+        # Only confirm_shorten (or no fields): nothing to update. Never
+        # build an empty UPDATE; close cleanly and refuse.
+        c.close(); return err("invalid token")
     c.execute("BEGIN IMMEDIATE")
     c.execute(f"UPDATE tokens SET {', '.join(sets)} WHERE id=?", (*vals, tid))
     if set(d.keys()) == {"name"}:
@@ -1844,12 +1921,12 @@ def auth_apply_key():
         if row:
             try:
                 c.execute("UPDATE apply_keys SET last_used=?,last_ip=?,calls=calls+1 WHERE id=?",
-                          (int(time.time()), (request.remote_addr or "")[:64], row["id"]))
+                          (int(time.time()), _client_ip()[:64], row["id"]))
                 c.commit()
             except Exception: pass
         c.close()
     if not row:
-        ip = request.remote_addr or ""
+        ip = _client_ip()
         if not rate_ok("v1fail:" + ip, 60, 60): abort(429)
         _note_security_event("v1fail:" + ip, 20, 60,
                              f"IP {ip} 1 分钟内无效令牌请求 ≥20 次，请检查令牌是否已过期或泄露")
@@ -2015,7 +2092,7 @@ def api_help():
     _addr = HELP_ADDRESS or "http://<your-host>:8210"
     _addr_zh = _addr.replace("(LAN)", "（局域网）").replace("(tailnet)", "（尾网）").replace(" or ", " 或 ")
     _addr_en = _addr.replace("（局域网）", "(LAN)").replace("（尾网）", "(tailnet)").replace(" 或 ", " or ")
-    _pub = PUBLIC_HTTPS_URL or "https://<your-public-hostname>"
+    _pub = PUBLIC_HTTPS_URL or "(not configured: set OKEY_PUBLIC_HTTPS_URL)"
     resp = Response((HELP_TEXT_ZH.replace("__OKEY_ADDRESS__", _addr_zh).replace("__OKEY_PUBLIC_HTTPS_URL__", _pub) if lang == "zh" else HELP_TEXT_EN.replace("__OKEY_ADDRESS__", _addr_en).replace("__OKEY_PUBLIC_HTTPS_URL__", _pub)).replace("__APP_VERSION__", APP_VERSION),
                     mimetype="text/plain; charset=utf-8")
     resp.headers["Content-Language"] = "zh-CN" if lang == "zh" else "en"
@@ -2030,8 +2107,8 @@ Language: default English; ?lang=zh / ?lang=en or Accept-Language: zh.
 1. Login: POST /api/login {"username":"<user>","password":"<pass>"}
    Sets okey_session (HttpOnly) + okey_csrf cookies. Send X-CSRF-Token: <csrf> on every POST/PUT/PATCH/DELETE. Session 3h.
    GET /api/me -> {"user":..,"role":"admin"|"sub","needs_setup":false}
-   Update reminder (admin only): disabled by default. Set UPDATE_CHECK_URL explicitly to enable; the server then checks at most once per 24h (3s timeout, silent on failure) and only shows a banner when a strictly newer version exists. It never downloads or upgrades anything. Current version: __APP_VERSION__.
-   Public HTTPS (optional, via reverse proxy/Tunnel): __OKEY_PUBLIC_HTTPS_URL__. Separate from the LAN/tailnet address above and from PUBLIC_URL (the ntfy Click target). Cookies use Secure only when the peer is in the trusted-proxy list (OKEY_TRUSTED_PROXIES; default: the measured Tunnel origin peer) and X-Forwarded-Proto is https. Direct LAN/tailnet HTTP stays without Secure.
+   Update reminder (admin only): disabled by default. Set UPDATE_CHECK_URL explicitly to enable; the server then checks at most once per 24h (3s timeout, silent on failure; the check time persists in data/update-check.json (0600) across restarts) and only shows a banner when a strictly newer version exists. It never downloads or upgrades anything. Current version: __APP_VERSION__.
+   Public HTTPS (optional, via reverse proxy/Tunnel): __OKEY_PUBLIC_HTTPS_URL__. Separate from the LAN/tailnet address above and from PUBLIC_URL (the ntfy Click target). Cookies use Secure only when the peer is in the trusted-proxy list (OKEY_TRUSTED_PROXIES; code default is EMPTY = trust none, production compose sets it explicitly to the measured Tunnel origin peer) and X-Forwarded-Proto is https. Direct LAN/tailnet HTTP stays without Secure.
 
 2. Secrets: GET /api/secrets -> [{id,key_name,allowed_domains,inject_type,last_used,tokens:[...]}]
    Values are never returned here.
@@ -2081,8 +2158,8 @@ HELP_TEXT_ZH = """Okey - AI 调用说明
 1. 登录: POST /api/login {"username":"<账号>","password":"<密码>"}
    响应设置 cookie: okey_session (HttpOnly) + okey_csrf (可读); 所有 POST/PUT/PATCH/DELETE 带 X-CSRF-Token: <csrf>; 会话 3 小时。
    GET /api/me -> {"user":..,"role":"admin"|"sub","needs_setup":false}
-   更新提醒（仅管理员）：默认关闭。显式设置 UPDATE_CHECK_URL 后，服务端至多每 24 小时检查一次（3 秒超时，失败静默），仅当存在严格更高版本时显示横条；只提示，绝不下载或自动升级。当前版本：__APP_VERSION__。
-   公网 HTTPS（可选，经反向代理/Tunnel）：__OKEY_PUBLIC_HTTPS_URL__。它与上面的局域网/尾网地址、以及 ntfy 点击目标 PUBLIC_URL 互不相关、各自独立。Cookie 仅当对端在可信代理名单内（OKEY_TRUSTED_PROXIES；默认仅实测 Tunnel 回源对端）且 X-Forwarded-Proto 为 https 时才带 Secure；局域网/尾网直连 HTTP 不带 Secure。
+   更新提醒（仅管理员）：默认关闭。显式设置 UPDATE_CHECK_URL 后，服务端至多每 24 小时检查一次（3 秒超时，失败静默；检查时间持久化在 data/update-check.json（0600），重启不重置），仅当存在严格更高版本时显示横条；只提示，绝不下载或自动升级。当前版本：__APP_VERSION__。
+   公网 HTTPS（可选，经反向代理/Tunnel）：__OKEY_PUBLIC_HTTPS_URL__。它与上面的局域网/尾网地址、以及 ntfy 点击目标 PUBLIC_URL 互不相关、各自独立。Cookie 仅当对端在可信代理名单内（OKEY_TRUSTED_PROXIES；代码默认空=不信任任何对端，生产 compose 显式设为实测 Tunnel 回源对端）且 X-Forwarded-Proto 为 https 时才带 Secure；局域网/尾网直连 HTTP 不带 Secure。
 
 2. 密钥列表: GET /api/secrets -> [{id,key_name,allowed_domains,inject_type,last_used,tokens:[...]}]
    这里永不返回密钥值; 分账号连末 4 位也看不到。
@@ -2126,7 +2203,7 @@ AI 规矩: 除建令牌那一次响应外, 不要把令牌或密钥打印到日�
 
 HELP_TEXT = HELP_TEXT_EN
 
-_BACKUP_TABLES = ("users", "projects", "secrets", "tokens", "audit", "apply_keys", "totp_secrets", "totp_recovery")
+_BACKUP_TABLES = ("users", "projects", "secrets", "tokens", "audit", "apply_keys", "totp_secrets", "totp_recovery", "totp_pending")  # pending is MAC-covered so tampering is detected, but import still discards it (see _preserve_current_users)
 def _backup_mac(c):
     # HMAC over the full schema DDL plus a canonical dump of every
     # backup table (all columns, all rows, type-tagged). AES-GCM AAD
@@ -2529,37 +2606,20 @@ def _preserve_current_users(path):
             marks = ",".join("?" * len(subs)) or "''"
             c.execute(f"UPDATE apply_keys SET revoked=1 WHERE revoked=0 "
                       f"AND username NOT IN ({marks})", subs)
-        # 2FA state: adopt the backup's totp rows for CURRENT usernames so a
-        # restore cannot silently drop 2FA. Rows for non-current accounts are
-        # dropped. Legacy backups without the tables keep the live rows.
+        # 2FA state is NEVER taken from the backup (default restore): the
+        # CURRENT totp_secrets/totp_recovery rows are carried over verbatim
+        # for every current account, so importing an old/disabled backup
+        # cannot silently turn off (or replace the factor of) an enabled
+        # 2FA. There is deliberately no opt-in checkbox path in this build.
+        # totp_pending IS covered by the backup MAC (tamper-evident) but is
+        # still discarded on import: a half-finished enrollment is never
+        # restored, and a backup cannot overwrite a live pending enrollment
+        # either -- re-bind after import if needed.
         _btables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "totp_pending" in _btables:
-            # A half-finished enrollment is not restored: re-bind after import.
             c.execute("DELETE FROM totp_pending")
-        _current = {r["username"] for r in rows}
-        if "totp_secrets" in _btables and "totp_recovery" in _btables:
-            c.row_factory = sqlite3.Row
-            _bsec = [dict(r) for r in c.execute("SELECT * FROM totp_secrets").fetchall()]
-            _brec = [dict(r) for r in c.execute("SELECT * FROM totp_recovery").fetchall()]
-            c.executescript("""
-            DROP TABLE IF EXISTS totp_secrets;
-            CREATE TABLE totp_secrets(username TEXT PRIMARY KEY, secret_nonce BLOB NOT NULL,
-              secret_ct BLOB NOT NULL, enabled INTEGER NOT NULL DEFAULT 0,
-              last_used_step INTEGER NOT NULL DEFAULT -1, created INTEGER NOT NULL DEFAULT 0,
-              enabled_at INTEGER);
-            DROP TABLE IF EXISTS totp_recovery;
-            CREATE TABLE totp_recovery(username TEXT NOT NULL, code_hash TEXT NOT NULL,
-              used INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT 0);
-            """)
-            for r in _bsec:
-                if r["username"] in _current:
-                    c.execute("INSERT INTO totp_secrets VALUES(?,?,?,?,?,?,?)",
-                              (r["username"], r["secret_nonce"], r["secret_ct"], r.get("enabled", 0),
-                               r.get("last_used_step", -1), r.get("created", 0), r.get("enabled_at")))
-            for r in _brec:
-                if r["username"] in _current:
-                    c.execute("INSERT INTO totp_recovery VALUES(?,?,?,?)",
-                              (r["username"], r["code_hash"], r.get("used", 0), r.get("created", 0)))
+        if False:  # backup 2FA rows intentionally unused; live rows below win
+            pass
         else:
             live_totp = []
             lt = db()
@@ -2817,7 +2877,7 @@ def auth_token():
           (hashlib.sha256(tok.encode()).hexdigest(), int(time.time()))).fetchone()
         c.close()
     if not row:
-        ip = request.remote_addr or ""
+        ip = _client_ip()
         if not rate_ok("v1fail:" + ip, 60, 60): abort(429)
         _note_security_event("v1fail:" + ip, 20, 60,
                              f"IP {ip} 1 分钟内无效令牌请求 ≥20 次，请检查令牌是否已过期或泄露")
@@ -2832,7 +2892,7 @@ def _record_token_use(tid):
     try:
         c = db()
         c.execute("UPDATE tokens SET last_used=?, last_ip=?, calls=calls+1 WHERE id=?",
-                  (int(time.time()), (request.remote_addr or "")[:64], tid))
+                  (int(time.time()), _client_ip()[:64], tid))
         c.commit()
     except Exception:
         pass
@@ -3454,15 +3514,15 @@ main{padding-top:28px}
 .fact code{font-size:12.5px}
 .fact.bad{color:var(--danger)}
 .item:last-of-type{border-bottom:0}
-.subblock{border:1px solid var(--border);border-radius:12px;padding:6px 16px 12px;margin:0 0 14px}
+.subblock{border:1px solid var(--border);border-radius:12px;padding:4px 12px 8px;margin:0 0 10px}.subhead{display:flex;align-items:center;gap:8px;min-height:48px;flex-wrap:wrap}.subhead .submeta{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}.subhead .subname{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.subhead .submeta{color:var(--muted);font-size:12.5px;white-space:nowrap}.subhead .subeditbtn{margin-left:auto;flex:none;min-height:44px;padding:8px 16px}.subbody{display:none;padding:4px 2px 2px}.subblock.open .subbody{display:block}.subblock.open .subeditbtn .subeditarr{transform:rotate(180deg)}.subeditarr{display:inline-block;transition:transform .15s}.subdanger{margin-top:10px;padding-top:10px;border-top:1px solid var(--border)}.subdanger .danger{border:1px solid var(--danger);background:transparent;color:var(--danger);border-radius:8px;padding:8px 14px;min-height:44px}.applyrow{display:flex;align-items:center;gap:8px;padding:7px 2px;border-top:1px solid var(--border);min-height:44px}.applyrow .applyinfo{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}.applyrow .danger{flex:none;border:1px solid var(--danger);background:transparent;color:var(--danger);border-radius:8px;padding:6px 12px;min-height:44px}.aklabel{display:block;font-size:12.5px;color:var(--muted);margin:8px 0 3px}.applyform .ak-days{max-width:160px}.issuebtn{width:100%;margin-top:10px;min-height:44px}.newsubbody{display:none}.createSub.open .newsubbody{display:block}.newsubtoggle{width:100%;text-align:left;min-height:44px}
 .subblock>.item{border-bottom:0;padding-bottom:4px}
 .subblock .applyhead{font-size:13px;font-weight:600;color:var(--muted);margin:8px 0 2px}
-.subblock .applylist{margin-left:12px}
+.subblock .applylist{margin-left:0}
 .applyform{display:flex;flex-wrap:wrap;gap:8px;margin:4px 0 8px}.applyform input{flex:1 1 160px;min-width:0}.applyform .ak-days{flex:0 1 130px}
-.subblock .applylist .item{padding:8px 2px}
+
 #applyresult:empty{display:none}
 #applyresult{border:1px solid var(--border);border-radius:12px;padding:12px 16px;margin:0 0 14px}
-.createSub{border-top:1px solid var(--border);margin-top:18px;padding-top:6px}
+.createSub{border-top:1px solid var(--border);margin-top:14px;padding-top:8px}
 .createSub .dlgbtns{position:static}
 .toktop{display:flex;align-items:center;justify-content:space-between;gap:12px}
 .toktop .tokdetail{color:var(--muted);font-size:13px;min-width:0;margin:0;overflow-wrap:anywhere}
@@ -3505,7 +3565,7 @@ main{padding-top:28px}
 <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21 2-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0 3 3L22 7l-3-3m-3.5 3.5L19 4"/></svg><span class="ibt" data-i="changepw"></span></button>
 <button class="secondary" id="logoutbtn" onclick="logout()" title="" data-i="logout" style="min-height:34px;padding:6px 12px"></button>
 </span></header>
-<div id="updbar" style="display:none"><span id="updmsg" class="updmsg"></span><span class="updops"><button type="button" class="ghost" onclick="dismissUpdate()" data-i="updLater"></button><button type="button" class="ghost" onclick="dismissUpdate()" data-i="updClose"></button></span></div>
+<div id="updbar" style="display:none"><span id="updmsg" class="updmsg"></span><span class="updops"><button type="button" class="ghost" onclick="laterUpdate()" data-i="updLater"></button><button type="button" class="ghost" onclick="dismissUpdate()" data-i="updClose"></button></span></div>
 <main>
 <div id="mainview">
 <section class="card" id="pendingcard" style="display:none"><div class="cardhead"><h3 data-i="pendinglist"></h3><span id="pendcount" class="pill"></span></div><div id="plist"></div></section>
@@ -3514,8 +3574,8 @@ main{padding-top:28px}
 <button id="addbtn" onclick="openAdd()" data-i="addkey"></button></span></div>
 <div class="toolbar"><label class="sr-only" for="search" data-i="search"></label>
 <input id="search" oninput="renderSecrets()" placeholder="">
-<div id="scount" role="status"></div><button id="sortbtn" type="button" class="ghost">最近调用</button></div>
-<div class="tblwrap"><table><thead><tr><th scope="col" data-i="key"></th><th scope="col" data-i="tokstate"></th><th scope="col" data-i="domains"></th><th scope="col" data-i="inject"></th><th scope="col" id="sortth" aria-sort="descending"><button type="button" id="sortheadbtn" class="sorthead" data-sort="1" data-i="lastused" title="点击切换排序"></button></th><th scope="col"><span class="sr-only" data-i="ops"></span></th></tr></thead>
+<div id="scount" role="status"></div><button id="sortbtn" type="button" class="ghost" data-i="sortRecent"></button></div>
+<div class="tblwrap"><table><thead><tr><th scope="col" data-i="key"></th><th scope="col" data-i="tokstate"></th><th scope="col" data-i="domains"></th><th scope="col" data-i="inject"></th><th scope="col" id="sortth" aria-sort="descending"><button type="button" id="sortheadbtn" class="sorthead" data-sort="1" data-i="lastused" data-ph="sortToggle"></button></th><th scope="col"><span class="sr-only" data-i="ops"></span></th></tr></thead>
 <tbody id="slist"></tbody></table></div>
 <div id="sempty" class="empty" style="display:none"></div>
 </section>
@@ -3529,10 +3589,13 @@ main{padding-top:28px}
 <section class="card"><div class="loghead"><h3 data-i="subaccounts" style="margin:0"></h3><span class="ops"><button class="ghost" onclick="showMain()" data-i="back"></button></span></div>
 <div id="ulist"></div>
 <div id="applyresult"></div>
-<div class="createSub">
+<div class="createSub" id="createsubbox">
+<button type="button" class="ghost newsubtoggle" onclick="toggleNewSub(this)"><span data-i="newsubtoggle"></span></button>
+<div class="newsubbody">
 <label class="fl" for="newu" data-i="username"></label><input id="newu" autocomplete="off">
 <label class="fl" for="newp" data-i="password"></label><input id="newp" type="password" autocomplete="new-password" onkeydown="if(event.key=='Enter')addUser()">
-<div class="dlgbtns"><button id="usersave" onclick="addUser()" data-i="createsub"></button></div>
+<div class="dlgbtns"><button id="usersave" class="primary" onclick="addUser()" data-i="createsub"></button></div>
+</div>
 </div>
 </section>
 </div>
@@ -3600,15 +3663,15 @@ main{padding-top:28px}
 <div id="toast" popover="manual" role="status" aria-live="polite" aria-atomic="true"></div>
 <script>
 let lang=(navigator.language||'').toLowerCase().startsWith('zh')?'zh':'en',secrets=[],needsSetup=false,authKnown=false,openTok=null,newTok={},autoFill=false,filledDom=null,role=null,auditPage=1,auditPages=1,deadOpen={};function isAdmin(){return role=='admin'}
-const I={zh:{tokstate:'令牌状态',nactive:'{n} 个有效',nonetok:'无',pendjump:'待审批 {n}',updMsg:'有新版本 {v}（当前 {c}），建议在方便时更新。',updLater:'稍后',updClose:'关闭',cffetch:'开启后，不受限的主账号令牌可以直接取走密钥明文：',cffetchok:'允许取用',subtitle:'程序拿令牌调用，密钥不出软件',setupsub:'首次创建管理员',confirmpw:'确认密码',createadmin:'创建管理员',pwshort:'密码至少 8 位',pwmismatch:'两次密码不一致',needuser:'请填写用户名',username:'用户名',password:'密码',login:'登录',logout:'退出登录',changepw:'改密码',totpTitle:'两步验证',totpHint:'输入动态码或 10 位恢复码',totpVerify:'验证',totpBack:'返回登录',totpEnabledNote:'仅管理员登录需要第二步；子账号、申请凭据和令牌调用不受影响。',totpOn:'已启用',totpLeft:'剩余恢复码 {n} 个',totpPwPh:'当前密码',totpPwSetup:'当前密码（设置两步验证）',totpUnsaved:'恢复码尚未保存，确定关闭吗？关闭后将无法再次查看。',totpSavedOk:'我已保存',totpClose:'仍要关闭',totpRegen:'重生恢复码',totpDisable:'解绑两步验证',totpBegin:'开始绑定',totpManual:'扫码或手动输入密钥：',totpEnableBtn:'验证并启用',totpSaved:'恢复码（只显示一次，请保存）：',totpDownload:'下载',totpOff:'已解绑',export:'导出备份',secrets:'密钥',search:'搜索键名 / 令牌用途 / 申请人…',key:'键名',value:'值',domains:'允许域名',inject:'注入方式',injectname:'自定义注入字段名',backupfile:'备份文件',loading:'加载中…',auditloaded:'审计日志已加载',networkfail:'网络请求失败，请检查网络后重试',requestfail:'请求失败，请重试',startupfail:'无法加载 Okey，请检查网络后刷新页面',lastused:'最近使用',never:'从未',addsecret:'添加 / 更新',addkey:'添加 Key',edit:'编辑',cancel:'取消',editvalue:'留空不改',save:'保存',tokens:'令牌',gentoken:'生成令牌',noteph:'用途：申请来做什么',audit:'审计日志',back:'返回',revoke:'吊销',rename:'改名',applicant:'申请人',purpose:'用途',expires:'到期',expNever:'永不过期',exp7:'7 天',exp30:'30 天',exp90:'90 天',expired:'已过期',calls:'调用',created:'创建',restrictions:'限制',adv:'高级限制（可选）',methodsPh:'允许方法，如 POST 或 GET,POST（留空不限）',pathsPh:'允许路径前缀，如 /api/v1/chat/completions（逗号分隔，留空不限）',archived:'已吊销/已拒绝/已过期',filterActor:'操作人',filterAction:'动作',filterBtn:'筛选',filterReset:'重置',verifyBtn:'校验日志链',verifyOk:'审计日志链完整',verifyBad:'审计日志链断裂',del:'删除',newpw:'新密码（至少8位）',oldpw:'旧密码',nosecret:'还没有密钥，点「添加 Key」。',nomatch:'没有匹配的密钥',notoken:'还没有令牌',noaudit:'暂无日志',saved:'已保存',deleted:'已删除',revoked:'已吊销',tokengot:'令牌只显示一次，请复制',pwok:'密码已修改',confirmdel:'确定删除？',active:'有效',revokedst:'已吊销',allowfetch:'允许取用（默认关）',copy:'复制',copied:'已复制',copyfail:'复制失败，请长按选中文本手动复制',exportnote:'备份含元数据，按敏感文件保管。主密钥单独保管，恢复需两者齐全。',callcurl:'curl 调用',callpy:'Python 调用',subaccounts:'分账号',createsub:'创建分账号',nosub:'还没有分账号',subcreated:'分账号已创建',subdeleted:'分账号已删除，令牌已吊销',pendinglist:'待审批令牌',approve:'批准',reject:'拒绝',pending:'待审批',rejected:'已拒绝',approved:'已批准',fetchon:'允许取用',fetchoff:'不取用',pendingnote:'待审批，批准后才能调用',applied:'申请',exportlog:'导出日志',prevpage:'上一页',nextpage:'下一页',mktitle:'主密钥（只显示这一次）',mkwarn1:'这是解密备份用的主密钥，只显示这一次。',mkwarn2:'请单独保管，不要和备份放一起。丢了无法恢复备份，泄露等于所有密钥泄露。',mkwarn3:'恢复时把这串 64 位十六进制存为 secrets/master.key。',mksaved:'我已保存',mkold:'旧主密钥（选填，恢复备份用）',mkbad:'旧主密钥须为 64 位十六进制，或选 .key 文件',mkfile:'选 .key 文件',import:'导入备份',importwarn1:'导入会覆盖当前密钥、令牌和日志。',importwarn2:'备份里的已吊销令牌可能复活；创建者不是当前账号的令牌会被吊销。',importwarn3:'当前账号、密码和登录状态保留，备份里的账号不导入。恢复前会自动备份当前库。',importwarn4:'当前主密钥必须能解密备份，否则拒绝导入。',importgo:'导入恢复',importpick:'请选择备份文件',importok:'导入成功，正在刷新',importauditwarn:'导入成功，但审计日志写入失败，正在刷新',auditwarn:'审计日志写入失败',loadfail:'刷新失败，新令牌已显示在下方请先复制',tokoverwrite:'已有未复制的新令牌，生成新的会覆盖它，确定？',exportfail:'导出失败',logfail:'日志加载失败，请重试',refreshfail:'操作成功，但刷新失败，请手动刷新',retry:'重试',tokexpire:'登录已失效：新令牌未复制前请勿刷新页面，复制后重新登录',editToken:'编辑令牌',renew:'续期30天',daysLeft:'剩 {n} 天',expSoon:'{n}天后到期',okCalls:'成功',failCalls:'失败',purgeExpired:'清理失效令牌',keepExpiry:'不修改到期',deletedn:'已清理 {n} 条',filterFrom:'开始日期',filterTo:'结束日期',methodsLabel:'允许方法',pathsLabel:'允许路径',ops:'操作',showval:'显示',hideval:'隐藏',seccount:'共 {n} 个密钥',confirmTitle:'请确认',cfdelete:'确定要删除吗？此操作不可恢复。',cfrevoke:'确定要吊销这个令牌吗？吊销后立即失效。',cfrenew:'确认续期30天？新到期日 {new}（当前剩余 {left} 天）。',cfgen:'确认生成新令牌？用途：{name}；范围：{scope}。',cfedittok:'确认保存修改？用途：{name}；范围：{scope}。',cfsecret:'确认保存密钥？键名：{name}；允许域名：{dom}；注入：{inj}。',avail:'有可用令牌',noavail:'无可用令牌',pendn:'待审 {n}',tokcount:'共 {n} 个令牌',expand:'展开',collapse:'收起',mproject:'项目',sortRecent:'最近调用',sortABC:'ABC 顺序',tokno:'令牌 #{n}',applykey:'申请凭据',issueapply:'发放申请凭据',applyname:'凭据名（可选）',applyallow:'允许申请的密钥（逗号分隔，留空不限）',applygot:'申请凭据只显示一次，请复制',applyrevoked:'申请凭据已吊销',noapply:'还没有申请凭据',applyloadfail:'申请凭据列表加载失败，请重试（不要重复发放）',cfrevokeapply:'撤销这把申请凭据？撤销后立即失效。',cfissueapply:'确认发放申请凭据？范围：可申请的密钥 {scope}；用途：仅提交令牌申请，不能直接调用密钥、不能批准；有效期 {days} 天。',applydays:'有效天数（默认 90）',applyScopeAll:'无限制（全部密钥）',totpRebind:'重新绑定（旧的在新码验证成功前保持有效）',cfapprove:'确认批准此令牌？批准后将按下方范围生效。',cfreject:'确认拒绝此令牌申请？拒绝后该令牌立即失效。',scopeUnlimited:'无范围限制（全域）',scopeMethodsNone:'方法无限制',scopePathsNone:'路径无限制',cfshorten:'缩短到期日？当前 {old} → 新 {new}（剩余 {oldDays} 天 → {newDays} 天），确定保存吗？',expNeverShort:'永不过期'},
-en:{tokstate:'Tokens',nactive:'{n} active',nonetok:'None',pendjump:'{n} pending',updMsg:'Update {v} is available (current {c}).',updLater:'Later',updClose:'Dismiss',cffetch:'Unrestricted admin tokens will be able to read the plaintext of:',cffetchok:'Allow fetch',subtitle:'Apps call with tokens; secrets stay here',setupsub:'Create the admin account',confirmpw:'Confirm password',createadmin:'Create admin',pwshort:'Password must be at least 8 characters',pwmismatch:'Passwords do not match',needuser:'Enter a username',username:'Username',password:'Password',login:'Login',logout:'Log out',changepw:'Change password',totpTitle:'Two-step verification',totpHint:'Enter the 6-digit code or a 10-char recovery code',totpVerify:'Verify',totpBack:'Back to login',totpEnabledNote:'Only admin login needs a second step; sub-accounts, apply keys and token calls are unaffected.',totpOn:'Enabled',totpLeft:'{n} recovery codes left',totpPwPh:'Current password',totpPwSetup:'Current password (to set up 2FA)',totpUnsaved:'Recovery codes not saved yet. Close anyway? They cannot be shown again.',totpSavedOk:'I saved them',totpClose:'Close anyway',totpRegen:'Regenerate recovery codes',totpDisable:'Disable two-step verification',totpBegin:'Start enrollment',totpManual:'Scan or enter manually:',totpEnableBtn:'Verify & enable',totpSaved:'Recovery codes (shown once — save them):',totpDownload:'Download',totpOff:'Disabled',export:'Export backup',secrets:'Secrets',search:'Search keys, token purpose or applicant…',key:'Key',value:'Value',domains:'Allowed domains',inject:'Inject via',injectname:'Custom header/query name',backupfile:'Backup file',loading:'Loading…',auditloaded:'Audit log loaded',networkfail:'Network request failed. Check your connection and try again.',requestfail:'Request failed. Please try again.',startupfail:'Could not load Okey. Check your connection, then refresh the page.',lastused:'Last used',never:'Never',addsecret:'Add / update',addkey:'Add Key',edit:'Edit',cancel:'Cancel',editvalue:'Leave blank to keep',save:'Save',tokens:'Tokens',gentoken:'Generate token',noteph:'Purpose: what it is for',audit:'Audit log',back:'Back',revoke:'Revoke',rename:'Rename',applicant:'Applicant',purpose:'Purpose',expires:'Expires',expNever:'Never expires',exp7:'7 days',exp30:'30 days',exp90:'90 days',expired:'expired',calls:'Calls',created:'Created',restrictions:'Restrictions',adv:'Restrictions (optional)',methodsPh:'Methods, e.g. POST or GET,POST (blank = any)',pathsPh:'Path prefixes, e.g. /api/v1/chat/completions (comma separated, blank = any)',archived:'Revoked/Rejected/Expired',filterActor:'Actor',filterAction:'Action',filterBtn:'Filter',filterReset:'Reset',verifyBtn:'Verify chain',verifyOk:'Audit chain intact',verifyBad:'Audit chain broken',del:'Delete',newpw:'New password (8+)',oldpw:'Old password',nosecret:'No secrets yet. Click Add Key.',nomatch:'No matching secrets',notoken:'No tokens yet',noaudit:'No log entries',saved:'Saved',deleted:'Deleted',revoked:'Revoked',tokengot:'Shown once — copy it now',pwok:'Password changed',confirmdel:'Delete for sure?',active:'active',revokedst:'revoked',allowfetch:'Allow fetch (off by default)',copy:'Copy',copied:'Copied',copyfail:'Copy failed — press and hold to select the text manually',exportnote:'Backup contains metadata; treat as sensitive. Keep the master key separately; restore needs both.',callcurl:'curl',callpy:'Python',subaccounts:'Sub-accounts',createsub:'Create sub-account',nosub:'No sub-accounts yet',subcreated:'Sub-account created',subdeleted:'Sub-account deleted, tokens revoked',pendinglist:'Pending tokens',approve:'Approve',reject:'Reject',pending:'pending',rejected:'rejected',approved:'Approved',fetchon:'fetch on',fetchoff:'fetch off',pendingnote:'Pending approval — usable after admin approves',applied:'applied',exportlog:'Export log',prevpage:'Previous',nextpage:'Next',mktitle:'Master key (shown only once)',mkwarn1:'This master key decrypts your backups. It is shown only once.',mkwarn2:'Store it separately from the backup. Losing it makes backups unrecoverable; leaking it exposes every secret.',mkwarn3:'To restore, save this 64-char hex string as secrets/master.key.',mksaved:'I saved it',mkold:'Old master key (optional, for restore)',mkbad:'Old master key must be 64 hex chars, or pick a .key file',mkfile:'Pick .key file',import:'Import backup',importwarn1:'Importing overwrites current secrets, tokens and log.',importwarn2:'Revoked tokens in the backup may come back; tokens whose creator is not a current account are revoked.',importwarn3:'Current accounts, passwords and login session are kept. Backup accounts are not imported, and the current database is auto-backed-up first.',importwarn4:'The current master key must decrypt the backup or the import is refused.',importgo:'Import & restore',importpick:'Choose a backup file',importok:'Imported, refreshing',importauditwarn:'Imported, but audit log write failed; refreshing',auditwarn:'Audit log write failed',loadfail:'Refresh failed — the new token is shown below, copy it first',tokoverwrite:'An uncopied new token is shown; generating another replaces it. Continue?',exportfail:'Export failed',logfail:'Could not load the log. Please retry.',refreshfail:'Done, but refresh failed. Please refresh manually.',retry:'Retry',tokexpire:'Session expired: copy the new token before refreshing, then log in again',editToken:'Edit token',renew:'Renew 30d',daysLeft:'{n}d left',expSoon:'expires in {n}d',okCalls:'OK',failCalls:'Failed',purgeExpired:'Purge stale tokens',keepExpiry:'Keep expiry',deletedn:'Removed {n}',filterFrom:'From date',filterTo:'To date',methodsLabel:'Allowed methods',pathsLabel:'Allowed paths',ops:'Actions',showval:'Show',hideval:'Hide',seccount:'{n} secret(s)',confirmTitle:'Please confirm',cfdelete:'Delete this? This cannot be undone.',cfrevoke:'Revoke this token? It stops working immediately.',cfrenew:'Extend by 30 days? New expiry {new} (currently {left} days left).',cfgen:'Create a new token? Purpose: {name}; scope: {scope}.',cfedittok:'Save these changes? Purpose: {name}; scope: {scope}.',cfsecret:'Save this secret? Key: {name}; allowed domains: {dom}; injection: {inj}.',avail:'Usable token(s)',noavail:'No usable token',pendn:'{n} pending',tokcount:'{n} token(s)',expand:'Expand',collapse:'Collapse',mproject:'Project',sortRecent:'Recently called',sortABC:'A-Z by name',tokno:'Token #{n}',applykey:'Apply key',issueapply:'Issue apply key',applyname:'Key name (optional)',applyallow:'Allowed secrets (comma separated, blank = any)',applygot:'Shown once — copy it now',applyrevoked:'Apply key revoked',noapply:'No apply keys yet',applyloadfail:'Could not load apply keys. Retry - do not issue duplicates.',cfrevokeapply:'Revoke this apply key? It stops working immediately.',cfissueapply:'Issue this apply key? Scope: secrets that may be applied for: {scope}; use: submit token applications only — cannot call secrets directly or approve; valid {days} days.',applydays:'Valid days (default 90)',applyScopeAll:'unlimited (all secrets)',totpRebind:'Re-bind (old stays valid until the new code verifies)',cfapprove:'Approve this token? It takes effect with the scope shown below.',cfreject:'Reject this token application? It stops working immediately.',scopeUnlimited:'No scope limit (all)',scopeMethodsNone:'Any method',scopePathsNone:'Any path',cfshorten:'Shorten expiry? Current {old} -> new {new} ({oldDays}d left -> {newDays}d), save anyway?',expNeverShort:'Never expires'}};
+const I={zh:{tokstate:'令牌状态',nactive:'{n} 个有效',nonetok:'无',pendjump:'待审批 {n}',updMsg:'有新版本 {v}（当前 {c}），建议在方便时更新。',updLater:'稍后',updClose:'关闭',cffetch:'开启后，不受限的主账号令牌可以直接取走密钥明文：',cffetchok:'允许取用',subtitle:'程序拿令牌调用，密钥不出软件',setupsub:'首次创建管理员',confirmpw:'确认密码',createadmin:'创建管理员',pwshort:'密码至少 8 位',pwmismatch:'两次密码不一致',needuser:'请填写用户名',username:'用户名',password:'密码',login:'登录',logout:'退出登录',changepw:'改密码',totpTitle:'两步验证',totpHint:'输入动态码或 10 位恢复码',totpVerify:'验证',totpBack:'返回登录',totpEnabledNote:'仅管理员登录需要第二步；子账号、申请凭据和令牌调用不受影响。',totpOn:'已启用',totpLeft:'剩余恢复码 {n} 个',totpPwPh:'当前密码',totpPwSetup:'当前密码（设置两步验证）',totpUnsaved:'恢复码尚未保存，确定关闭吗？关闭后将无法再次查看。',totpSavedOk:'我已保存',totpClose:'仍要关闭',totpRegen:'重生恢复码',totpDisable:'解绑两步验证',totpBegin:'开始绑定',totpManual:'扫码或手动输入密钥：',totpEnableBtn:'验证并启用',totpSaved:'恢复码（只显示一次，请保存）：',totpDownload:'下载',totpOff:'已解绑',export:'导出备份',secrets:'密钥',search:'搜索键名 / 令牌用途 / 申请人…',key:'键名',value:'值',domains:'允许域名',inject:'注入方式',injectname:'自定义注入字段名',backupfile:'备份文件',loading:'加载中…',auditloaded:'审计日志已加载',networkfail:'网络请求失败，请检查网络后重试',requestfail:'请求失败，请重试',startupfail:'无法加载 Okey，请检查网络后刷新页面',lastused:'最近使用',never:'从未',addsecret:'添加 / 更新',addkey:'添加 Key',edit:'编辑',cancel:'取消',editvalue:'留空不改',save:'保存',tokens:'令牌',gentoken:'生成令牌',noteph:'用途：申请来做什么',audit:'审计日志',back:'返回',revoke:'吊销',rename:'改名',applicant:'申请人',purpose:'用途',expires:'到期',expNever:'永不过期',exp7:'7 天',exp30:'30 天',exp90:'90 天',expired:'已过期',calls:'调用',created:'创建',restrictions:'限制',adv:'高级限制（可选）',methodsPh:'允许方法，如 POST 或 GET,POST（留空不限）',pathsPh:'允许路径前缀，如 /api/v1/chat/completions（逗号分隔，留空不限）',archived:'已吊销/已拒绝/已过期',filterActor:'操作人',filterAction:'动作',filterBtn:'筛选',filterReset:'重置',verifyBtn:'校验日志链',verifyOk:'审计日志链完整',verifyBad:'审计日志链断裂',del:'删除',newpw:'新密码（至少8位）',oldpw:'旧密码',nosecret:'还没有密钥，点「添加 Key」。',nomatch:'没有匹配的密钥',notoken:'还没有令牌',noaudit:'暂无日志',saved:'已保存',deleted:'已删除',revoked:'已吊销',tokengot:'令牌只显示一次，请复制',pwok:'密码已修改',confirmdel:'确定删除？',active:'有效',revokedst:'已吊销',allowfetch:'允许取用（默认关）',copy:'复制',copied:'已复制',copyfail:'复制失败，请长按选中文本手动复制',exportnote:'备份含元数据，按敏感文件保管。主密钥单独保管，恢复需两者齐全。',callcurl:'curl 调用',callpy:'Python 调用',subaccounts:'分账号',createsub:'创建分账号',nosub:'还没有分账号',subcreated:'分账号已创建',subdeleted:'分账号已删除，令牌已吊销',pendinglist:'待审批令牌',approve:'批准',reject:'拒绝',pending:'待审批',rejected:'已拒绝',approved:'已批准',fetchon:'允许取用',fetchoff:'不取用',pendingnote:'待审批，批准后才能调用',applied:'申请',exportlog:'导出日志',prevpage:'上一页',nextpage:'下一页',mktitle:'主密钥（只显示这一次）',mkwarn1:'这是解密备份用的主密钥，只显示这一次。',mkwarn2:'请单独保管，不要和备份放一起。丢了无法恢复备份，泄露等于所有密钥泄露。',mkwarn3:'恢复时把这串 64 位十六进制存为 secrets/master.key。',mksaved:'我已保存',mkold:'旧主密钥（选填，恢复备份用）',mkbad:'旧主密钥须为 64 位十六进制，或选 .key 文件',mkfile:'选 .key 文件',import:'导入备份',importwarn1:'导入会覆盖当前密钥、令牌和日志。',importwarn2:'备份里的已吊销令牌可能复活；创建者不是当前账号的令牌会被吊销。',importwarn3:'当前账号、密码、登录状态和两步验证（2FA）状态保留，备份里的账号与 2FA 不导入、不覆盖；恢复前会自动备份当前库。',importwarn4:'当前主密钥必须能解密备份，否则拒绝导入。',importgo:'导入恢复',importpick:'请选择备份文件',importok:'导入成功，正在刷新',importauditwarn:'导入成功，但审计日志写入失败，正在刷新',auditwarn:'审计日志写入失败',loadfail:'刷新失败，新令牌已显示在下方请先复制',tokoverwrite:'已有未复制的新令牌，生成新的会覆盖它，确定？',exportfail:'导出失败',logfail:'日志加载失败，请重试',refreshfail:'操作成功，但刷新失败，请手动刷新',retry:'重试',tokexpire:'登录已失效：新令牌未复制前请勿刷新页面，复制后重新登录',editToken:'编辑令牌',renew:'续期30天',daysLeft:'剩 {n} 天',expSoon:'{n}天后到期',okCalls:'成功',failCalls:'失败',purgeExpired:'清理失效令牌',keepExpiry:'不修改到期',deletedn:'已清理 {n} 条',filterFrom:'开始日期',filterTo:'结束日期',methodsLabel:'允许方法',pathsLabel:'允许路径',ops:'操作',showval:'显示',hideval:'隐藏',seccount:'共 {n} 个密钥',confirmTitle:'请确认',cfdelete:'确定要删除吗？此操作不可恢复。',cfrevoke:'确定要吊销这个令牌吗？吊销后立即失效。',cfrenew:'确认续期30天？新到期日 {new}（当前剩余 {left} 天）。',cfgen:'确认生成新令牌？用途：{name}；范围：{scope}。',cfedittok:'确认保存修改？用途：{name}；范围：{scope}。',cfsecret:'确认保存密钥？键名：{name}；允许域名：{dom}；注入：{inj}。',avail:'有可用令牌',noavail:'无可用令牌',pendn:'待审 {n}',tokcount:'共 {n} 个令牌',expand:'展开',collapse:'收起',mproject:'项目',sortRecent:'最近调用',sortABC:'ABC 顺序',tokno:'令牌 #{n}',applykey:'申请凭据',issueapply:'发放申请凭据',subedit:'编辑',subcollapse:'收起',newsubtoggle:'+ 新建分账号',applydayslabel:'有效期（天）',applyallowlabel:'允许申请的密钥',applyallowph:'密钥名，逗号分隔，留空=全部',applycount:'{n} 张申请凭据',cfTotpOff:'解绑将关闭两步验证，恢复码与动态码立即失效，此后仅密码即可登录。确定解绑吗？',cfTotpRegen:'重生将作废全部旧恢复码（已保存的旧码不可再用），并生成 10 个新恢复码。确定重生吗？',sortToggle:'点击切换排序',applyname:'凭据名（可选）',applyallow:'允许申请的密钥',applygot:'申请凭据只显示一次，请复制',applyrevoked:'申请凭据已吊销',noapply:'还没有申请凭据',applyloadfail:'申请凭据列表加载失败，请重试（不要重复发放）',cfrevokeapply:'撤销这把申请凭据？撤销后立即失效。',cfissueapply:'确认发放申请凭据？范围：可申请的密钥 {scope}；用途：仅提交令牌申请，不能直接调用密钥、不能批准；有效期 {days} 天。',applydays:'有效天数（默认 90）',applyScopeAll:'无限制（全部密钥）',totpRebind:'重新绑定（旧的在新码验证成功前保持有效）',cfapprove:'确认批准此令牌？批准后将按下方范围生效。',cfreject:'确认拒绝此令牌申请？拒绝后该令牌立即失效。',scopeUnlimited:'无范围限制（全域）',scopeMethodsNone:'方法无限制',scopePathsNone:'路径无限制',cfshorten:'缩短到期日？当前 {old} → 新 {new}（剩余 {oldDays} 天 → {newDays} 天），确定保存吗？',expNeverShort:'永不过期'},
+en:{tokstate:'Tokens',nactive:'{n} active',nonetok:'None',pendjump:'{n} pending',updMsg:'Update {v} is available (current {c}).',updLater:'Later',updClose:'Dismiss',cffetch:'Unrestricted admin tokens will be able to read the plaintext of:',cffetchok:'Allow fetch',subtitle:'Apps call with tokens; secrets stay here',setupsub:'Create the admin account',confirmpw:'Confirm password',createadmin:'Create admin',pwshort:'Password must be at least 8 characters',pwmismatch:'Passwords do not match',needuser:'Enter a username',username:'Username',password:'Password',login:'Login',logout:'Log out',changepw:'Change password',totpTitle:'Two-step verification',totpHint:'Enter the 6-digit code or a 10-char recovery code',totpVerify:'Verify',totpBack:'Back to login',totpEnabledNote:'Only admin login needs a second step; sub-accounts, apply keys and token calls are unaffected.',totpOn:'Enabled',totpLeft:'{n} recovery codes left',totpPwPh:'Current password',totpPwSetup:'Current password (to set up 2FA)',totpUnsaved:'Recovery codes not saved yet. Close anyway? They cannot be shown again.',totpSavedOk:'I saved them',totpClose:'Close anyway',totpRegen:'Regenerate recovery codes',totpDisable:'Disable two-step verification',totpBegin:'Start enrollment',totpManual:'Scan or enter manually:',totpEnableBtn:'Verify & enable',totpSaved:'Recovery codes (shown once — save them):',totpDownload:'Download',totpOff:'Disabled',export:'Export backup',secrets:'Secrets',search:'Search keys, token purpose or applicant…',key:'Key',value:'Value',domains:'Allowed domains',inject:'Inject via',injectname:'Custom header/query name',backupfile:'Backup file',loading:'Loading…',auditloaded:'Audit log loaded',networkfail:'Network request failed. Check your connection and try again.',requestfail:'Request failed. Please try again.',startupfail:'Could not load Okey. Check your connection, then refresh the page.',lastused:'Last used',never:'Never',addsecret:'Add / update',addkey:'Add Key',edit:'Edit',cancel:'Cancel',editvalue:'Leave blank to keep',save:'Save',tokens:'Tokens',gentoken:'Generate token',noteph:'Purpose: what it is for',audit:'Audit log',back:'Back',revoke:'Revoke',rename:'Rename',applicant:'Applicant',purpose:'Purpose',expires:'Expires',expNever:'Never expires',exp7:'7 days',exp30:'30 days',exp90:'90 days',expired:'expired',calls:'Calls',created:'Created',restrictions:'Restrictions',adv:'Restrictions (optional)',methodsPh:'Methods, e.g. POST or GET,POST (blank = any)',pathsPh:'Path prefixes, e.g. /api/v1/chat/completions (comma separated, blank = any)',archived:'Revoked/Rejected/Expired',filterActor:'Actor',filterAction:'Action',filterBtn:'Filter',filterReset:'Reset',verifyBtn:'Verify chain',verifyOk:'Audit chain intact',verifyBad:'Audit chain broken',del:'Delete',newpw:'New password (8+)',oldpw:'Old password',nosecret:'No secrets yet. Click Add Key.',nomatch:'No matching secrets',notoken:'No tokens yet',noaudit:'No log entries',saved:'Saved',deleted:'Deleted',revoked:'Revoked',tokengot:'Shown once — copy it now',pwok:'Password changed',confirmdel:'Delete for sure?',active:'active',revokedst:'revoked',allowfetch:'Allow fetch (off by default)',copy:'Copy',copied:'Copied',copyfail:'Copy failed — press and hold to select the text manually',exportnote:'Backup contains metadata; treat as sensitive. Keep the master key separately; restore needs both.',callcurl:'curl',callpy:'Python',subaccounts:'Sub-accounts',createsub:'Create sub-account',nosub:'No sub-accounts yet',subcreated:'Sub-account created',subdeleted:'Sub-account deleted, tokens revoked',pendinglist:'Pending tokens',approve:'Approve',reject:'Reject',pending:'pending',rejected:'rejected',approved:'Approved',fetchon:'fetch on',fetchoff:'fetch off',pendingnote:'Pending approval — usable after admin approves',applied:'applied',exportlog:'Export log',prevpage:'Previous',nextpage:'Next',mktitle:'Master key (shown only once)',mkwarn1:'This master key decrypts your backups. It is shown only once.',mkwarn2:'Store it separately from the backup. Losing it makes backups unrecoverable; leaking it exposes every secret.',mkwarn3:'To restore, save this 64-char hex string as secrets/master.key.',mksaved:'I saved it',mkold:'Old master key (optional, for restore)',mkbad:'Old master key must be 64 hex chars, or pick a .key file',mkfile:'Pick .key file',import:'Import backup',importwarn1:'Importing overwrites current secrets, tokens and log.',importwarn2:'Revoked tokens in the backup may come back; tokens whose creator is not a current account are revoked.',importwarn3:'Current accounts, passwords, login session and 2FA state are kept. Backup accounts and 2FA are not imported or overwritten; the current database is auto-backed-up first.',importwarn4:'The current master key must decrypt the backup or the import is refused.',importgo:'Import & restore',importpick:'Choose a backup file',importok:'Imported, refreshing',importauditwarn:'Imported, but audit log write failed; refreshing',auditwarn:'Audit log write failed',loadfail:'Refresh failed — the new token is shown below, copy it first',tokoverwrite:'An uncopied new token is shown; generating another replaces it. Continue?',exportfail:'Export failed',logfail:'Could not load the log. Please retry.',refreshfail:'Done, but refresh failed. Please refresh manually.',retry:'Retry',tokexpire:'Session expired: copy the new token before refreshing, then log in again',editToken:'Edit token',renew:'Renew 30d',daysLeft:'{n}d left',expSoon:'expires in {n}d',okCalls:'OK',failCalls:'Failed',purgeExpired:'Purge stale tokens',keepExpiry:'Keep expiry',deletedn:'Removed {n}',filterFrom:'From date',filterTo:'To date',methodsLabel:'Allowed methods',pathsLabel:'Allowed paths',ops:'Actions',showval:'Show',hideval:'Hide',seccount:'{n} secret(s)',confirmTitle:'Please confirm',cfdelete:'Delete this? This cannot be undone.',cfrevoke:'Revoke this token? It stops working immediately.',cfrenew:'Extend by 30 days? New expiry {new} (currently {left} days left).',cfgen:'Create a new token? Purpose: {name}; scope: {scope}.',cfedittok:'Save these changes? Purpose: {name}; scope: {scope}.',cfsecret:'Save this secret? Key: {name}; allowed domains: {dom}; injection: {inj}.',avail:'Usable token(s)',noavail:'No usable token',pendn:'{n} pending',tokcount:'{n} token(s)',expand:'Expand',collapse:'Collapse',mproject:'Project',sortRecent:'Recently called',sortABC:'A-Z by name',tokno:'Token #{n}',applykey:'Apply key',issueapply:'Issue apply key',subedit:'Edit',subcollapse:'Collapse',newsubtoggle:'+ New sub-account',applydayslabel:'Valid for (days)',applyallowlabel:'Secrets it may request',applyallowph:'Names, comma-separated, empty = all',applycount:'{n} apply keys',cfTotpOff:'Unbinding turns off two-factor authentication: recovery codes and authenticator codes stop working and only the password will be needed. Unbind?',cfTotpRegen:'Regenerating invalidates ALL old recovery codes (saved copies stop working) and issues 10 new ones. Regenerate?',sortToggle:'Click to toggle sorting',applyname:'Key name (optional)',applyallow:'Allowed secrets (comma separated, blank = any)',applygot:'Shown once — copy it now',applyrevoked:'Apply key revoked',noapply:'No apply keys yet',applyloadfail:'Could not load apply keys. Retry - do not issue duplicates.',cfrevokeapply:'Revoke this apply key? It stops working immediately.',cfissueapply:'Issue this apply key? Scope: secrets that may be applied for: {scope}; use: submit token applications only — cannot call secrets directly or approve; valid {days} days.',applydays:'Valid days (default 90)',applyScopeAll:'unlimited (all secrets)',totpRebind:'Re-bind (old stays valid until the new code verifies)',cfapprove:'Approve this token? It takes effect with the scope shown below.',cfreject:'Reject this token application? It stops working immediately.',scopeUnlimited:'No scope limit (all)',scopeMethodsNone:'Any method',scopePathsNone:'Any path',cfshorten:'Shorten expiry? Current {old} -> new {new} ({oldDays}d left -> {newDays}d), save anyway?',expNeverShort:'Never expires'}};
 const ERROR_ZH={
-  'allow_fetch must be boolean':'取用开关设置无效','audit unavailable':'审计日志暂不可用','fetch disabled for restricted token':'受限令牌禁止明文取用','token expired':'令牌已过期','method not allowed for this token':'该令牌不允许这个请求方法','path not allowed for this token':'该令牌不允许这个请求路径','token must be revoked first':'只能彻底删除已吊销、已拒绝或已过期的令牌','backup file required':'请选择备份文件','backup file is corrupt':'备份文件已损坏','backup has no admin account':'备份中没有管理员账号','backup signature invalid':'备份签名无效','unsigned backup refused; re-export with the current version':'拒绝无签名备份，请用当前版本重新导出','invalid backup file':'备份文件无效','master key cannot decrypt this backup':'当前主密钥无法解密此备份','invalid allowed_domains':'允许域名格式无效','wildcard too broad':'通配域名范围过宽','invalid inject_name':'注入字段名无效','inject_name not allowed':'注入字段名不允许','body too large':'请求内容超过大小限制','cannot create pre-import snapshot':'无法创建导入前快照','cannot store master key':'无法保存主密钥','creator no longer exists':'令牌创建者已不存在','dns failed':'域名解析失败','domain not allowed':'域名不在允许列表中','fetch disabled for sub-account tokens':'分账号令牌禁止明文取用','fetch disabled for this project':'此项目未启用明文取用','fetch disabled for this secret':'此密钥未启用明文取用','forbidden':'无权限执行此操作','https url required':'仅允许 HTTPS 地址','import failed, current data restored':'导入失败，已恢复原数据','import in progress':'备份导入进行中','invalid body':'请求数据格式无效','invalid credentials':'用户名或密码错误','invalid headers':'请求头无效','invalid inject_name configured for this secret':'此密钥的注入字段配置无效','invalid inject_type':'注入方式无效','invalid key name':'密钥名无效','invalid master key':'主密钥格式无效','invalid method':'请求方法不允许','invalid page':'页码无效','invalid password':'密码格式无效','invalid request':'请求无效','invalid secret':'密钥无效','invalid token':'令牌无效','invalid url':'URL 无效','invalid username':'用户名无效','invalid username or password':'用户名或密码无效','key and value required':'请填写密钥名和值','maintenance in progress':'系统维护中，请稍后重试','master key does not decrypt existing secrets':'主密钥无法解密现有密钥','master key file and pasted key differ':'文件与输入的主密钥不一致','not found':'内容不存在','not pending':'该令牌不在待审批状态','other requests still in progress, try again':'仍有请求进行中，请稍后重试','password too long':'密码过长','password too short':'密码至少 8 位','passwords do not match':'两次密码不一致','port not allowed':'端口不允许','private target denied':'不允许访问私有网络目标','secret not allowed for this token':'此令牌未获准访问该密钥','secret not found':'密钥不存在','secret value too long':'密钥值过长（上限 16KB）','setup already completed':'已完成初始化设置','shortening expiry requires confirmation':'缩短到期日需要确认','too many attempts':'操作过于频繁，请稍后重试','too many concurrent proxy requests':'代理请求过多，请稍后重试','too many concurrent requests for this token':'此令牌请求过多，请稍后重试','too many token requests':'令牌创建过于频繁，请稍后重试','unauthorized':'登录已失效，请重新登录','upstream error':'上游服务请求失败','upstream response timeout':'上游响应超时','username already exists':'用户名已存在','wrong old password':'旧密码错误','invalid apply key':'申请凭据无效','allowed_methods and allowed_paths are required':'申请必须填写允许方法与允许路径','secret not in apply allowlist':'该密钥不在申请凭据白名单内','unknown secret in allowed_secrets':'白名单里有不存在的密钥名','invalid code':'验证码错误','setup not started':'尚未开始绑定','invalid request':'请求无效','2fa not enabled':'两步验证未启用'
+  'allow_fetch must be boolean':'取用开关设置无效','audit unavailable':'审计日志暂不可用','fetch disabled for restricted token':'受限令牌禁止明文取用','token expired':'令牌已过期','method not allowed for this token':'该令牌不允许这个请求方法','path not allowed for this token':'该令牌不允许这个请求路径','token must be revoked first':'只能彻底删除已吊销、已拒绝或已过期的令牌','backup file required':'请选择备份文件','backup file is corrupt':'备份文件已损坏','backup has no admin account':'备份中没有管理员账号','backup signature invalid':'备份签名无效','unsigned backup refused; re-export with the current version':'拒绝无签名备份，请用当前版本重新导出','invalid backup file':'备份文件无效','master key cannot decrypt this backup':'当前主密钥无法解密此备份','invalid allowed_domains':'允许域名格式无效','wildcard too broad':'通配域名范围过宽','invalid inject_name':'注入字段名无效','inject_name not allowed':'注入字段名不允许','body too large':'请求内容超过大小限制','cannot create pre-import snapshot':'无法创建导入前快照','cannot store master key':'无法保存主密钥','creator no longer exists':'令牌创建者已不存在','dns failed':'域名解析失败','domain not allowed':'域名不在允许列表中','fetch disabled for sub-account tokens':'分账号令牌禁止明文取用','fetch disabled for this project':'此项目未启用明文取用','fetch disabled for this secret':'此密钥未启用明文取用','forbidden':'无权限执行此操作','https url required':'仅允许 HTTPS 地址','import failed, current data restored':'导入失败，已恢复原数据','import in progress':'备份导入进行中','invalid body':'请求数据格式无效','invalid credentials':'用户名或密码错误','invalid headers':'请求头无效','invalid inject_name configured for this secret':'此密钥的注入字段配置无效','invalid inject_type':'注入方式无效','invalid key name':'密钥名无效','invalid master key':'主密钥格式无效','invalid method':'请求方法不允许','invalid page':'页码无效','invalid password':'密码格式无效','invalid request':'请求无效','invalid secret':'密钥无效','invalid token':'令牌无效','invalid url':'URL 无效','invalid username':'用户名无效','invalid username or password':'用户名或密码无效','key and value required':'请填写密钥名和值','maintenance in progress':'系统维护中，请稍后重试','master key does not decrypt existing secrets':'主密钥无法解密现有密钥','master key file and pasted key differ':'文件与输入的主密钥不一致','not found':'内容不存在','not pending':'该令牌不在待审批状态','other requests still in progress, try again':'仍有请求进行中，请稍后重试','password too long':'密码过长','password too short':'密码至少 8 位','passwords do not match':'两次密码不一致','port not allowed':'端口不允许','private target denied':'不允许访问私有网络目标','secret not allowed for this token':'此令牌未获准访问该密钥','secret not found':'密钥不存在','secret value too long':'密钥值过长（上限 16KB）','setup already completed':'已完成初始化设置','shortening expiry requires confirmation':'缩短到期日需要确认','too many attempts':'操作过于频繁，请稍后重试','too many concurrent proxy requests':'代理请求过多，请稍后重试','too many concurrent requests for this token':'此令牌请求过多，请稍后重试','too many token requests':'令牌创建过于频繁，请稍后重试','unauthorized':'登录已失效，请重新登录','upstream error':'上游服务请求失败','upstream response timeout':'上游响应超时','username already exists':'用户名已存在','wrong old password':'旧密码错误','invalid apply key':'申请凭据无效','allowed_methods and allowed_paths are required':'申请必须填写允许方法与允许路径','secret not in apply allowlist':'该密钥不在申请凭据白名单内','unknown secret in allowed_secrets':'白名单里有不存在的密钥名','invalid code':'验证码错误','setup not started':'尚未开始绑定','2fa not enabled':'两步验证未启用'
 };
-function errorText(e){const s=String(e??'');if(lang==='zh'&&ERROR_ZH[s])return ERROR_ZH[s];if(/failed to fetch|network|connection/i.test(s))return I[lang].networkfail;if(/^\d{3}$/.test(s))return I[lang].requestfail+' (HTTP '+s+')';if(lang==='zh')return I[lang].requestfail;return s||I[lang].requestfail}
+function errorText(e){const s=String(e??'');if(lang==='zh'&&ERROR_ZH[s])return ERROR_ZH[s];if(/failed to fetch|network|connection/i.test(s))return I[lang].networkfail;if(/^\d{3}$/.test(s))return I[lang].requestfail+' (HTTP '+s+')';if(lang==='zh'){let _safe=s&&s.length<=120&&!/^\d+$/.test(s);return _safe?(I[lang].requestfail+': '+s):I[lang].requestfail}return s||I[lang].requestfail}
 const AUDIT_ACTIONS={
-zh:{admin_create:'创建管理员',audit_export:'导出审计日志',backup_export:'导出备份',backup_import:'导入备份',backup_import_start:'开始导入备份',fetch:'取用密钥',fetch_denied:'密钥取用被拒绝',login:'登录成功',login_failed:'登录失败',logout:'退出登录',master_key_imported:'导入主密钥',master_key_shown:'显示主密钥',password_change:'修改密码',password_change_failed:'密码修改失败',proxy:'代理请求',proxy_denied:'代理请求被拒绝',secret_delete:'删除密钥',secret_update:'更新密钥',secret_upsert:'添加或更新密钥',subaccount_create:'创建分账号',subaccount_delete:'删除分账号',token_approve:'批准令牌',token_create:'创建令牌',token_rename:'改令牌名',token_update:'编辑令牌',token_delete:'删除令牌',token_delete_bulk:'批量清理令牌',token_reject:'拒绝令牌',token_revoke:'吊销令牌',apply_key_create:'发放申请凭据',apply_key_revoke:'吊销申请凭据'},
-en:{admin_create:'Admin account created',audit_export:'Audit log exported',backup_export:'Backup exported',backup_import:'Backup imported',backup_import_start:'Backup import started',fetch:'Secret fetched',fetch_denied:'Secret fetch denied',login:'Logged in',login_failed:'Login failed',logout:'Logged out',master_key_imported:'Master key imported',master_key_shown:'Master key displayed',password_change:'Password changed',password_change_failed:'Password change failed',proxy:'Proxy request',proxy_denied:'Proxy request denied',secret_delete:'Secret deleted',secret_update:'Secret updated',secret_upsert:'Secret added or updated',subaccount_create:'Sub-account created',subaccount_delete:'Sub-account deleted',token_approve:'Token approved',token_create:'Token created',token_rename:'Token renamed',token_update:'Token updated',token_delete:'Token deleted',token_delete_bulk:'Stale tokens purged',token_reject:'Token rejected',token_revoke:'Token revoked',apply_key_create:'Apply key issued',apply_key_revoke:'Apply key revoked'}
+zh:{admin_create:'创建管理员',audit_export:'导出审计日志',backup_export:'导出备份',backup_import:'导入备份',backup_import_start:'开始导入备份',fetch:'取用密钥',fetch_denied:'密钥取用被拒绝',login:'登录成功',login_failed:'登录失败',logout:'退出登录',master_key_imported:'导入主密钥',master_key_shown:'显示主密钥',password_change:'修改密码',password_change_failed:'密码修改失败',proxy:'代理请求',proxy_denied:'代理请求被拒绝',secret_delete:'删除密钥',secret_update:'更新密钥',secret_upsert:'添加或更新密钥',subaccount_create:'创建分账号',subaccount_delete:'删除分账号',token_approve:'批准令牌',token_create:'创建令牌',token_rename:'改令牌名',token_update:'编辑令牌',token_delete:'删除令牌',token_delete_bulk:'批量清理令牌',token_reject:'拒绝令牌',token_revoke:'吊销令牌',apply_key_create:'发放申请凭据',apply_key_revoke:'吊销申请凭据',totp_setup_begin:'开始绑定两步验证',totp_enabled:'启用两步验证',totp_disabled:'解绑两步验证',totp_recovery_regenerated:'重生恢复码',totp_disable_failed:'两步验证解绑/重生失败',login_2fa_failed:'两步验证登录失败',login_2fa_totp:'两步验证登录（动态码）',login_2fa_recovery:'两步验证登录（恢复码）',token_pending_expired:'待审批令牌已过期失效'},
+en:{admin_create:'Admin account created',audit_export:'Audit log exported',backup_export:'Backup exported',backup_import:'Backup imported',backup_import_start:'Backup import started',fetch:'Secret fetched',fetch_denied:'Secret fetch denied',login:'Logged in',login_failed:'Login failed',logout:'Logged out',master_key_imported:'Master key imported',master_key_shown:'Master key displayed',password_change:'Password changed',password_change_failed:'Password change failed',proxy:'Proxy request',proxy_denied:'Proxy request denied',secret_delete:'Secret deleted',secret_update:'Secret updated',secret_upsert:'Secret added or updated',subaccount_create:'Sub-account created',subaccount_delete:'Sub-account deleted',token_approve:'Token approved',token_create:'Token created',token_rename:'Token renamed',token_update:'Token updated',token_delete:'Token deleted',token_delete_bulk:'Stale tokens purged',token_reject:'Token rejected',token_revoke:'Token revoked',apply_key_create:'Apply key issued',apply_key_revoke:'Apply key revoked',totp_setup_begin:'2FA setup begun',totp_enabled:'2FA enabled',totp_disabled:'2FA unbound',totp_recovery_regenerated:'Recovery codes regenerated',totp_disable_failed:'2FA disable/regenerate failed',login_2fa_failed:'2FA login failed',login_2fa_totp:'2FA login (authenticator)',login_2fa_recovery:'2FA login (recovery code)',token_pending_expired:'Pending token expired'},
 };
 function auditAction(action){return (AUDIT_ACTIONS[lang]||AUDIT_ACTIONS.en)[action]||action}
 function applyLang(){document.documentElement.lang=lang=='zh'?'zh':'en';
@@ -3621,6 +3684,7 @@ function applyLang(){document.documentElement.lang=lang=='zh'?'zh':'en';
  document.getElementById('exportbtn').title=I[lang].export;
  document.getElementById('importbtn').title=I[lang].import;
  document.getElementById('pwbtn').title=I[lang].changepw;
+ document.getElementById('sortheadbtn').title=I[lang].sortToggle;
  for(const [id,key] of [['logbtn','audit'],['usersbtn','subaccounts'],['exportbtn','export'],['importbtn','import'],['pwbtn','changepw']]){let b=document.getElementById(id);b.setAttribute('aria-label',I[lang][key])}
  for(const [id,key] of [['af_actor','filterActor'],['af_action','filterAction'],['af_from','filterFrom'],['af_to','filterTo']]){let e=document.getElementById(id);if(e)e.setAttribute('aria-label',I[lang][key])}
  applyAuth();renderSecrets()}
@@ -3650,7 +3714,7 @@ function t2Close(){_t2Saved=true;let d=document.getElementById('t2dlg');if(d.ope
 async function totpSettings(){if(role!='admin')return;_t2Saved=true;
  let st;try{st=await api('GET','/api/2fa/status')}catch(e){toast(errorText(e));return}
  let body=I[lang].totpEnabledNote+'<br><br>';
- if(st.enabled){body+='<b>'+I[lang].totpOn+'</b> · '+I[lang].totpLeft.replace('{n}',st.recovery_left)+'<br><br><input id="t2pw" type="password" class="tin" autocomplete="current-password" placeholder="'+I[lang].totpPwPh+'"><input id="t2code" class="tin" inputmode="text" autocomplete="one-time-code" placeholder="123456"><br><br><button class="ghost" onclick="totpAction(true)">'+I[lang].totpRegen+'</button> <button class="ghost" onclick="totpBegin()">'+I[lang].totpRebind+'</button> <button class="danger" onclick="totpAction(false)">'+I[lang].totpDisable+'</button><div id="t2setup"></div>'}
+ if(st.enabled){body+='<b>'+I[lang].totpOn+'</b> · '+I[lang].totpLeft.replace('{n}',st.recovery_left)+'<br><br><input id="t2pw" type="password" class="tin" autocomplete="current-password" placeholder="'+I[lang].totpPwPh+'"><input id="t2code" class="tin" inputmode="text" autocomplete="one-time-code" placeholder="123456"><br><br><button class="ghost" onclick="totpAction(true,this)">'+I[lang].totpRegen+'</button> <button class="ghost" onclick="totpBegin()">'+I[lang].totpRebind+'</button> <button class="danger" onclick="totpAction(false,this)">'+I[lang].totpDisable+'</button><div id="t2setup"></div>'}
  else{body+='<input id="t2pwsetup" type="password" class="tin" autocomplete="current-password" placeholder="'+I[lang].totpPwSetup+'"><br><br><button class="primary" onclick="totpBegin()">'+I[lang].totpBegin+'</button><div id="t2setup"></div>'}
  t2Open(body)}
 async function totpBegin(){try{let pw=document.getElementById('t2pwsetup')||document.getElementById('t2pw');let d=await api('POST','/api/2fa/setup',{password:pw?pw.value:'',code:(document.getElementById('t2code')||{}).value||''});
@@ -3663,9 +3727,11 @@ function showRecovery(codes){if(!codes)return;_t2Saved=false;let txt=codes.join(
  let h='<b>'+I[lang].totpSaved+'</b><br><br><code style="white-space:pre-wrap">'+esc(txt)+'</code><br><br><button class="ghost" id="t2copy" data-t="'+esc(txt)+'" onclick="copyText(this)">'+I[lang].copy+'</button> <a class="ghost" download="okey-recovery-codes.txt" href="data:text/plain;charset=utf-8,'+encodeURIComponent(txt)+'">'+I[lang].totpDownload+'</a><br><br><label class="toggle"><input type="checkbox" id="t2savedok" onchange="_t2Saved=this.checked"> <span>'+I[lang].totpSavedOk+'</span></label>';
  t2Open(h)}
 async function t2TryClose(){if(!_t2Saved&&!await cfAsk(I[lang].totpUnsaved,'',I[lang].totpClose))return;_t2Saved=true;t2Close()}
-async function totpAction(regen){let pw=document.getElementById('t2pw'),c=document.getElementById('t2code');
+async function totpAction(regen,btn){let pw=document.getElementById('t2pw'),c=document.getElementById('t2code');if(!pw||!c)return;
+ if(!await cfAsk(regen?I[lang].cfTotpRegen:I[lang].cfTotpOff,'',regen?I[lang].totpRegen:I[lang].totpDisable))return;
+ let _btns=document.querySelectorAll('#t2dlg button');_btns.forEach(b=>b.disabled=true);
  try{let d=await api('POST','/api/2fa/disable',{password:pw.value,code:c.value.trim(),regenerate:regen});
- t2Close();if(regen){showRecovery(d.recovery_codes)}else{totpEnabled=false;applyAuth();toast(I[lang].totpOff)}}catch(e){toast(errorText(e))}}
+ pw.value='';c.value='';t2Close();if(regen){showRecovery(d.recovery_codes)}else{totpEnabled=false;applyAuth();toast(I[lang].totpOff)}}catch(e){toast(errorText(e));_btns.forEach(b=>b.disabled=false)}}
 async function login(){if(authBusy)return;authBusy=true;let b=document.getElementById('loginbtn');b.disabled=true;lerr.textContent='';
  try{let _r=await api('POST','/api/login',{username:u.value,password:p.value});
   if(_r&&_r.need_2fa){show2fa();return}
@@ -3726,6 +3792,7 @@ async function show(){let m=await api('GET','/api/me');needsSetup=!!m.needs_setu
  document.getElementById('usersbtn').style.display=isAdmin()?'':'none';checkUpdate();
  startPoll()}
 async function checkUpdate(){if(!isAdmin())return;try{let r=await api('GET','/api/update-check');if(r&&r.update_available&&r.latest){if(document.cookie.split('; ').find(x=>x.startsWith('okey_upd_dismissed='))?.split('=')[1]===String(r.latest))return;let b=document.getElementById('updbar');document.getElementById('updmsg').textContent=I[lang].updMsg.replace('{v}',r.latest).replace('{c}',r.current||'');b.dataset.latest=r.latest;b.style.display='flex'}}catch(e){}}
+function laterUpdate(){let b=document.getElementById('updbar');if(b)b.style.display='none'}
 function dismissUpdate(){let b=document.getElementById('updbar');if(b&&b.dataset.latest){try{document.cookie='okey_upd_dismissed='+encodeURIComponent(b.dataset.latest)+';path=/;max-age=31536000;samesite=lax'}catch(e){}}if(b)b.style.display='none'}
 async function load(){secrets=await api('GET','/api/secrets');
  for(let sid in newTok){let x=secrets.find(v=>v.id==sid);let t=x&&x.tokens.find(v=>v.id==newTok[sid].token_id);if(t){newTok[sid].status=tokStatus(t);newTok[sid].methods=t.allowed_methods||'';newTok[sid].paths=t.allowed_paths||''}else delete newTok[sid]}
@@ -3762,7 +3829,7 @@ function fmtUsed(ts){if(!ts)return I[lang].never;let d=ts-Date.now()/1000,a=Math
  return a<60?f.format(0,'second'):a<3600?f.format(Math.round(d/60),'minute'):a<86400?f.format(Math.round(d/3600),'hour'):a<2592000?f.format(Math.round(d/86400),'day'):fmtAbs(ts)}
 function secStatus(x){let act=(x.tokens||[]).filter(t=>tokStatus(t)=='active').length;let pend=isAdmin()?(x.tokens||[]).filter(t=>tokStatus(t)=='pending').length:0;return {act:act,pend:pend,on:act>0}}
 function tokState(x){let st=secStatus(x);return `<span class="tstate"><span class="dot ${st.on?'on':'off'}" aria-hidden="true"></span>${st.on?I[lang].nactive.replace('{n}',st.act):I[lang].nonetok}</span>${st.pend?` <span class="pill pillwarn">${I[lang].pendn.replace('{n}',st.pend)}</span>`:''}${secExpBadge(x)?` <span>${secExpBadge(x)}</span>`:''}`}
-function secExpBadge(x){let best=null;for(const t of (x.tokens||[])){if(tokStatus(t)!='active'||!t.expires_at)continue;let d=daysLeft(t);if(d===null||d<=0||d>90)continue;if(best===null||d<best)best=d}if(best===null)return '';let txt=I[lang].expSoon.replace('{n}',best);return `<span class="expbadge ${best<=30?'soon':'warn'}">${txt}</span>`}
+function secExpBadge(x){let best=null,hasExp=false;for(const t of (x.tokens||[])){let _st=tokStatus(t);if(_st=='expired'){hasExp=true;continue}if(_st!='active'||!t.expires_at)continue;let d=daysLeft(t);if(d===null||d<=0||d>90)continue;if(best===null||d<best)best=d}if(best===null)return hasExp?`<span class="expbadge bad">${I[lang].expired}</span>`:'';let txt=I[lang].expSoon.replace('{n}',best);return `<span class="expbadge ${best<=30?'soon':'warn'}">${txt}</span>`}
 function tokNoOf(x){let ts=(x.tokens||[]).slice().sort((a,b)=>b.id-a.id);let t=ts.find(t=>tokStatus(t)=='active')||ts[0];return t?'#'+t.id:null}
 function fpOf(x){let n=tokNoOf(x);return n?I[lang].tokno.replace('{n}',n.slice(1)):I[lang].notoken}
 let sortMode='recent';
@@ -3820,7 +3887,7 @@ function copyLegacy(text,host){/* plain-HTTP pages have no navigator.clipboard: 
  try{a.showPopover()}catch(e){}
  a.focus();a.select();try{a.setSelectionRange(0,a.value.length)}catch(e){}
  let ok=false;try{ok=document.execCommand('copy')}catch(e){ok=false}
- let _selOk=false;try{_selOk=!!a.selectionStart&&a.selectionEnd>=text.length}catch(e){_selOk=false}
+ let _selOk=false;try{_selOk=(a.selectionStart===0&&(a.selectionEnd-a.selectionStart)>=text.length)}catch(e){_selOk=false}
  try{a.hidePopover()}catch(e){}
  a.remove();return !!(ok&&_selOk)}
 async function copyText(btn){let t=btn.dataset&&btn.dataset.t||'';if(!t){toast(I[lang].copyfail);return}
@@ -3940,13 +4007,20 @@ async function revoke(id,btn){if(btn&&btn.disabled)return;let _f=findTok(id);let
 async function purgeTok(id,btn){if(btn&&btn.disabled)return;let _f=findTok(id);let _tn=_f?((purposeOf(_f.t)||('#'+id))+' #'+id):('#'+id);if(!await cfAsk(I[lang].cfdelete,_tn,I[lang].del))return;if(btn)btn.disabled=true;
  try{await api('DELETE',`/api/tokens/${id}/purge`);toast(I[lang].deleted);await refreshAfterSuccess(load)}catch(e){toast(errorText(e));if(btn)btn.disabled=false}}
 async function openUsers(btn){if(btn&&btn.disabled)return;if(btn)btn.disabled=true;
- try{await loadUsers();document.getElementById('mainview').style.display='none';document.getElementById('logview').style.display='none';document.getElementById('usersview').style.display='block';scrollTo({top:0})}catch(e){toast(errorText(e))}finally{if(btn)btn.disabled=false}}
+ try{await loadUsers();let _cbx=document.getElementById('createsubbox');if(_cbx)_cbx.classList.remove('open');document.getElementById('mainview').style.display='none';document.getElementById('logview').style.display='none';document.getElementById('usersview').style.display='block';scrollTo({top:0})}catch(e){toast(errorText(e))}finally{if(btn)btn.disabled=false}}
+function applyStatus(a){if(a.revoked)return 'revoked';if(a.expires_at&&a.expires_at*1000<=Date.now())return 'expired';return 'active'}
+function applyExpBadge(a){let _st=applyStatus(a);if(_st=='revoked')return '';if(_st=='expired')return ' <span class="expbadge bad">'+I[lang].expired+'</span>';if(!a.expires_at)return '';let d=Math.ceil((a.expires_at*1000-Date.now())/86400000);if(d<=0||d>90)return '';let txt=I[lang].expSoon.replace('{n}',d);return ' <span class="expbadge '+(d<=30?'soon':'warn')+'">'+txt+'</span>'}
+function applyHeadBadge(list){let best=null;for(const a of (list||[])){if(applyStatus(a)!='active'||!a.expires_at)continue;let d=Math.ceil((a.expires_at*1000-Date.now())/86400000);if(d<=0||d>90)continue;if(best===null||d<best)best=d}if(best===null)return '';let txt=I[lang].expSoon.replace('{n}',best);return ' <span class="expbadge '+(best<=30?'soon':'warn')+'">'+txt+'</span>'}
+function toggleSub(btn){let blk=btn.closest('.subblock');if(!blk)return;let was=blk.classList.contains('open');document.querySelectorAll('.subblock.open').forEach(b=>{b.classList.remove('open');let bb=b.querySelector('.subeditbtn');if(bb)bb.setAttribute('aria-expanded','false')});document.querySelectorAll('.subeditbtn .subeditlabel').forEach(sp=>{sp.textContent=I[lang].subedit});btn.setAttribute('aria-expanded',was?'false':'true');if(!was){blk.classList.add('open');let t=btn.querySelector('.subeditlabel');if(t)t.textContent=I[lang].subcollapse}}
+function toggleNewSub(btn){let box=document.getElementById('createsubbox');if(box)box.classList.toggle('open')}
 async function loadUsers(){let us=await api('GET','/api/users');let aks=null,akerr=null;
  try{aks=await api('GET','/api/apply-keys')}catch(e){akerr=e}
  if(akerr)toast(I[lang].applyloadfail+' ('+errorText(akerr)+')');
  ulist.innerHTML=us.length?us.map(x=>{let mine=aks?aks.filter(a=>a.username==x.username&&!a.revoked):[];
-  let rows=akerr?`<div class="empty">${I[lang].applyloadfail}</div>`:mine.length?mine.map(a=>`<div class="item"><span><small>#${a.id} ${esc(a.name||I[lang].applykey)} · ${I[lang].active} · ${I[lang].expires} ${a.expires_at?fmtAbs(a.expires_at):I[lang].expNever}${a.allowed_secrets?' · '+esc(a.allowed_secrets):''} · ${I[lang].calls} ${a.calls}</small></span><button class="danger" onclick="revokeApply(${a.id},this)">${I[lang].revoke}</button></div>`).join(''):`<div class="empty">${I[lang].noapply}</div>`;
-  return `<div class="subblock"><div class="item"><span><b>${esc(x.username)}</b></span><span class="ops"><button class="secondary" ${akerr?'disabled':''} data-name="${esc(x.username)}" onclick="issueApply(this.dataset.name,this)">${I[lang].issueapply}</button><button class="danger" data-name="${esc(x.username)}" onclick="delUser(this.dataset.name,this)">${I[lang].del}</button></span></div><div class="applyform"><input class="ak-name" placeholder="${esc(I[lang].applyname)}" aria-label="${esc(I[lang].applyname)}"><input class="ak-allow" placeholder="${esc(I[lang].applyallow)}" aria-label="${esc(I[lang].applyallow)}"><input class="ak-days" type="number" min="1" max="3650" value="90" placeholder="${esc(I[lang].applydays)}" aria-label="${esc(I[lang].applydays)}"></div><div class="applyhead">${I[lang].applykey}</div><div class="applylist">${rows}</div></div>`}).join(''):`<div class="empty">${I[lang].nosub}</div>`}
+  let rows=akerr?`<div class="empty">${I[lang].applyloadfail}</div>`:mine.length?mine.map(a=>{let _ast=applyStatus(a);let _st=_ast=='revoked'?I[lang].revokedst:_ast=='expired'?I[lang].expired:I[lang].active;let _exp=a.expires_at?fmtAbs(a.expires_at):I[lang].expNever;return `<div class="applyrow"><span class="applyinfo">#${a.id} ${esc(a.name||I[lang].applykey)} · ${_st} · ${I[lang].expires} ${_exp}${a.allowed_secrets?' · '+esc(a.allowed_secrets):''} · ${I[lang].calls} ${a.calls}</span>${applyExpBadge(a)}<button class="danger" onclick="revokeApply(${a.id},this)">${I[lang].revoke}</button></div>`}).join(""):`<div class="empty">${I[lang].applykey} · 0</div>`;
+  let _cnt=akerr?'':I[lang].applycount.replace('{n}',mine.length);
+  let _subbadge=applyHeadBadge(mine);
+  return `<div class="subblock"><div class="subhead"><span class="subname"><b>${esc(x.username)}</b></span><span class="submeta">${_cnt}</span>${_subbadge}<button type="button" class="secondary subeditbtn" aria-expanded="false" data-name="${esc(x.username)}" onclick="toggleSub(this)"><span class="subeditlabel">${I[lang].subedit}</span> <span class="subeditarr">▾</span></button></div><div class="subbody"><div class="applyform"><label class="aklabel">${esc(I[lang].applyname)}</label><input class="ak-name" placeholder="${esc(I[lang].applyname)}" aria-label="${esc(I[lang].applyname)}"><label class="aklabel">${esc(I[lang].applyallowlabel)}</label><input class="ak-allow" placeholder="${esc(I[lang].applyallowph)}" aria-label="${esc(I[lang].applyallowph)}"><label class="aklabel">${esc(I[lang].applydayslabel)}</label><input class="ak-days" type="number" min="1" max="3650" value="90" aria-label="${esc(I[lang].applydayslabel)}"></div><button type="button" class="primary issuebtn" ${akerr?'disabled':''} data-name="${esc(x.username)}" onclick="issueApply(this.dataset.name,this)">${I[lang].issueapply}</button><div class="applyhead">${I[lang].applykey}</div><div class="applylist">${rows}</div><div class="subdanger"><button type="button" class="danger" data-name="${esc(x.username)}" onclick="delUser(this.dataset.name,this)">${I[lang].del}</button></div></div></div>`}).join(''):`<div class="empty">${I[lang].nosub}</div>`}
 async function issueApply(name,btn){if(btn&&btn.disabled)return;
  let _blk=btn?btn.closest('.subblock'):null;
  let _name=_blk?_blk.querySelector('.ak-name').value.trim():'';
@@ -3963,7 +4037,7 @@ async function issueApply(name,btn){if(btn&&btn.disabled)return;
 async function revokeApply(id,btn){if(btn&&btn.disabled)return;if(!await cfAsk(I[lang].cfrevokeapply,'#'+id,I[lang].revoke))return;btn.disabled=true;
  try{await api('DELETE','/api/apply-keys/'+id);toast(I[lang].applyrevoked);await loadUsers()}catch(e){toast(errorText(e));btn.disabled=false}}
 async function addUser(){let b=document.getElementById('usersave');if(b.disabled)return;b.disabled=true;
- try{await api('POST','/api/users',{username:newu.value.trim(),password:newp.value});newu.value='';newp.value='';toast(I[lang].subcreated);await refreshAfterSuccess(loadUsers)}catch(e){toast(errorText(e))}finally{b.disabled=false}}
+ try{await api('POST','/api/users',{username:newu.value.trim(),password:newp.value});newu.value='';newp.value='';toast(I[lang].subcreated);let _cb=document.getElementById('createsubbox');if(_cb)_cb.classList.remove('open');await refreshAfterSuccess(loadUsers)}catch(e){toast(errorText(e))}finally{b.disabled=false}}
 async function delUser(name,btn){if(btn&&btn.disabled)return;if(!await cfAsk(I[lang].cfdelete,name,I[lang].del))return;if(btn)btn.disabled=true;
  try{await api('DELETE','/api/users/'+encodeURIComponent(name));toast(I[lang].subdeleted);await refreshAfterSuccess(loadUsers,load)}catch(e){toast(errorText(e));if(btn)btn.disabled=false}}
 function startupFail(e){lerr.textContent=I[lang].startupfail;document.getElementById('retrybtn').style.display='block'}

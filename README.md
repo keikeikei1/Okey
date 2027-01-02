@@ -11,18 +11,26 @@ the service checks the domain allowlist, injects the secret, forwards, and
 redacts the secret from responses. Fetch mode GET /v1/secrets is off by
 default per secret. Bilingual UI following browser language. Multi-arch arm64/x86_64.
 
+## 界面截图 / Screenshots
+
+| 中文 | English |
+|---|---|
+| ![中文：创建管理员](docs/zh-01-setup.png) | ![English: setup](docs/en-01-setup.png) |
+| ![中文：主密钥](docs/zh-02-masterkey.png) | ![English: master key](docs/en-02-masterkey.png) |
+| ![中文：密钥列表](docs/zh-03-keys.png) | ![English: keys](docs/en-03-keys.png) |
+
 ## 部署 / Deploy
 ```bash
 mkdir -p data secrets && sudo chown -R 10001:10001 data secrets && chmod 700 data secrets
 # 容器以 UID 10001 运行：bind mount 目录属主必须是 10001，否则容器无权写入
 # (container runs as UID 10001; bind-mounted dirs must be owned by 10001)
-docker compose up -d --build
+docker compose pull && docker compose up -d   # 拉取 GHCR 镜像（公开 compose）；本地构建部署改用 docker compose up -d --build
 # 打开 http://<你的主机>:8210（compose 默认只绑本机/局域网，见 compose.yaml 的 ports）
 ```
 首次部署没有默认账号：第一次打开显示「创建管理员」页，自己设用户名和密码
 （至少 8 位），创建后自动登录；之后只显示登录页，注册接口关闭。
 谁先注册谁就是管理员，所以部署后请马上打开注册，不要把未注册的实例
-暴露给别人。只绑局域网+尾网 IP，不上公网。
+暴露给别人。内网直连（局域网+尾网明文 HTTP）与公网 HTTPS 入口（经反向代理/Tunnel，见「公网 HTTPS 入口」节）并存；应用本身不直接监听公网。
 创建管理员后会弹一次主密钥（64 位十六进制，解密备份用），只显示这一次、
 关掉不再显示，审计记 `master_key_shown`（不记值）。请单独存密码库，
 不要和备份放一起；恢复时把这串存为 `secrets/master.key`（权限 600）。
@@ -74,10 +82,10 @@ curl -X POST http://<你的主机>:8210/v1/proxy \
 但用户名、密码/令牌哈希、审计日志、密钥元数据是明文，**按敏感文件保管**。
 恢复：界面右上角导入图标（仅主账号）上传备份文件即可：导入只恢复密钥、
 令牌、日志（已吊销令牌可能复活；创建者不是当前账号的令牌——如已删分账号
-的旧令牌——导入时一律吊销，不会复活），**当前账号、密码和登录状态保留，
-备份里的账号不导入**，弹窗有警告；
+的旧令牌——导入时一律吊销，不会复活），**当前账号、密码、登录状态和两步验证（2FA）状态保留，
+备份里的账号与 2FA 不导入、不覆盖**（旧备份不会关闭已启用的 2FA），弹窗有警告；
 导入前自动把当前库快照到 `data/okey.db.pre-import-<时间>-<随机>.db`（600，
-可回滚，不自动删），校验备份完整性、精确 schema 白名单（表/列/类型、行类型与取值、引用不悬空、
+可回滚；自动快照只保留最近 5 份，启动与每次导入结束时清理更旧的自动快照（不删手动备份），校验备份完整性、精确 schema 白名单（表/列/类型、行类型与取值、引用不悬空、
 审计哈希链连续）、备份 HMAC 签名（覆盖全部表数据、元数据如允许域名/取用开关
 及完整 schema DDL 含索引定义，篡改即拒绝；旧版无签名或旧版签名备份拒绝导入，
 请用当前版本重新导出）、必需唯一约束（键名/令牌哈希/用户名）齐全、
@@ -199,13 +207,15 @@ require the current password.
 默认关闭、不外联。显式设置 `UPDATE_CHECK_URL` 后，服务端至多每 24 小时
 检查一次最新版本标记（3 秒超时、失败静默、并发单飞只发一次），仅当存在
 严格更高的 `vX.Y.Z` 版本时给管理员显示页内横条；只提示、绝不自动下载或
-升级，关闭状态按版本记住。当前版本由 `APP_VERSION` 给出（默认 `1.0.0`）。
+升级。检查时间持久化在 `data/update-check.json`（0600），重启不重置 24 小时窗口；
+「稍后」仅本次会话隐藏，「关闭」按版本记 1 年 Cookie。当前版本由 `APP_VERSION` 给出（默认 `1.0.0`）。
 Disabled by default with no outbound requests. Set `UPDATE_CHECK_URL`
 explicitly to enable: the server checks a latest-version marker at most
 once per 24h (3s timeout, silent on failure, single-flight under
 concurrency) and shows an in-page banner to admins only when a strictly
-newer `vX.Y.Z` exists. It never downloads or upgrades anything;
-dismissal is remembered per version. Current version: `APP_VERSION`
+newer `vX.Y.Z` exists. It never downloads or upgrades anything.
+The check time persists in `data/update-check.json` (0600) across restarts;
+“Later” hides for this session only, “Close” is remembered per version for 1 year. Current version: `APP_VERSION`
 (default `1.0.0`).
 
 ## 公网 HTTPS 入口 / Public HTTPS entry

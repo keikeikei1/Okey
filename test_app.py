@@ -991,8 +991,8 @@ assert any(x["key_name"] == "API_KEY" for x in c.get("/api/secrets").get_json())
 _html4 = c.get("/").data.decode()
 assert "importbtn" in _html4 and "importdlg" in _html4 and "submitImport" in _html4
 assert "import:'导入备份'" in _html4 and "import:'Import backup'" in _html4 and "importwarn" in _html4
-assert "当前账号、密码和登录状态保留" in _html4 and "备份里的管理员账号重新登录" not in _html4
-assert "Backup accounts are not imported" in _html4
+assert "账号、密码、登录状态和两步验证（2FA）状态保留" in _html4 and "备份里的管理员账号重新登录" not in _html4
+assert "2FA state are kept. Backup accounts and 2FA are not imported" in _html4
 
 # --- finalfix regressions ---
 # import schema validation: missing columns / bad types / orphan refs refused
@@ -2242,7 +2242,7 @@ try:
 except ValueError as _e:
     assert "signature" in str(_e), _e
 open(_bkpath, "wb").write(_bkdata)
-# disable 2FA, then import backup -> 2FA restored from backup rows
+# disable 2FA, then import backup -> S1: current (disabled) 2FA preserved, backup rows never adopted
 while int(time.time()) // 30 <= m._totp_row("kk")["last_used_step"]:
     time.sleep(0.2)
 _BH = {"X-CSRF-Token": _bk_client.get_cookie("okey_csrf").value}
@@ -2252,13 +2252,13 @@ assert _bk_client.get("/api/me").get_json()["totp_enabled"] is False
 _BH = {"X-CSRF-Token": _bk_client.get_cookie("okey_csrf").value}
 _r = _bk_client.post("/api/import", data={"backup": (_io.BytesIO(_bkdata), "okey-backup.db")}, headers=_BH, content_type="multipart/form-data")
 assert _r.status_code == 200, _r.data
-assert m._totp_enabled("kk") is True, "import must restore backup 2FA state"
+assert m._totp_enabled("kk") is False, "S1: import preserves CURRENT 2FA (disabled here); backup rows are never adopted"
 # recovery login closed loop after restore: use a still-unused backup recovery code
 _unused = [x for x in _newrec[1:] ]
 _rl = m.app.test_client()
 _rl.post("/api/login", json={"username": "kk", "password": "testpass123"})
 _r = _rl.post("/api/login/2fa", json={"code": _unused[0]})
-assert _r.status_code == 200, _r.data
+assert _r.status_code == 401, "S1: backup recovery codes must not revive after import (current 2FA preserved)"
 # QR fallback + CSP + mobile input attrs (source assertions)
 _src = pathlib.Path("app.py").read_text(encoding="utf-8")
 assert "img-src 'self' data:" in _src
@@ -2270,14 +2270,19 @@ assert "_t2Saved" in _src
 # setup response always carries manual secret even if QR generation fails
 _sc3 = m.app.test_client()
 _sc3.post("/api/login", json={"username": "kk", "password": "testpass123"})
-while int(time.time()) // 30 <= m._totp_row("kk")["last_used_step"]:
-    time.sleep(0.2)
-assert _sc3.post("/api/login/2fa", json={"code": m._totp_code(_raw_secret, int(time.time()) // 30)}).status_code == 200
+# S1 semantic: the import above preserved the CURRENT (disabled) 2FA state,
+# so kk has no totp row here. Re-enroll fresh (setup + enable) instead of
+# consuming the pre-import factor, then assert the setup response shape.
+assert m._totp_row("kk") is None and m._totp_enabled("kk") is False
 _SH3 = {"X-CSRF-Token": _sc3.get_cookie("okey_csrf").value}
-while int(time.time()) // 30 <= m._totp_row("kk")["last_used_step"]:
-    time.sleep(0.2)
-_r = _sc3.post("/api/2fa/setup", json={"password": "testpass123", "code": m._totp_code(_raw_secret, int(time.time()) // 30)}, headers=_SH3)
+_r = _sc3.post("/api/2fa/setup", json={"password": "testpass123"}, headers=_SH3)
 assert _r.status_code == 200 and len(_r.get_json().get("secret", "")) >= 26, _r.data
+_fresh_secret = _r.get_json()["secret"]
+import base64 as _b64f
+_raw_fresh = _b64f.b32decode(_fresh_secret)
+_r = _sc3.post("/api/2fa/enable", json={"code": m._totp_code(_raw_fresh, int(time.time()) // 30), "password": "testpass123"}, headers=_SH3)
+assert _r.status_code == 200 and len(_r.get_json().get("recovery_codes", [])) == 10, _r.data
+_raw_secret = _raw_fresh  # subsequent blocks use the fresh factor
 # ---- expiry-ui: issue/approve/reject confirmations (cfAsk, cancel = no request) ----
 _src2 = pathlib.Path("app.py").read_text(encoding="utf-8")
 assert "cfissueapply" in _src2 and "cfapprove" in _src2 and "cfreject" in _src2
@@ -2670,4 +2675,172 @@ assert "Public HTTPS" in _hupd_en and "OKEY_TRUSTED_PROXIES" in _hupd_en and "__
 assert "公网 HTTPS" in _hupd_zh and "OKEY_TRUSTED_PROXIES" in _hupd_zh and "__OKEY_PUBLIC_HTTPS_URL__" not in _hupd_zh
 assert "PUBLIC_URL" in _hupd_en and "PUBLIC_URL" in _hupd_zh
 print("UPD REMIND TESTS PASSED")
+# --- SUBUI COLLAPSE (default folded, Edit expands in place, one open at a time) ---
+_subui_html = _ac.get("/").data.decode()
+for _k in ("subedit", "subcollapse", "newsubtoggle", "applydayslabel", "applyallowlabel", "applyallowph", "applycount"):
+    assert _subui_html.count(_k + ":'") == 2, _k
+assert "applydayslabel:'有效期（天）'" in _subui_html and "applydayslabel:'Valid for (days)'" in _subui_html
+assert "applyallowph:'密钥名，逗号分隔，留空=全部'" in _subui_html
+assert "subedit:'编辑'" in _subui_html and "subedit:'Edit'" in _subui_html
+assert ".subbody{display:none" in _subui_html and ".subblock.open .subbody{display:block}" in _subui_html
+assert "function toggleSub(" in _subui_html and "function toggleNewSub(" in _subui_html
+assert ".subblock.open" in _subui_html and "querySelectorAll('.subblock.open')" in _subui_html
+assert "class=\"subhead\"" in _subui_html and "class=\"subbody\"" in _subui_html and "subeditbtn" in _subui_html
+assert "class=\"primary issuebtn\"" in _subui_html and ".issuebtn{width:100%" in _subui_html
+assert "function applyExpBadge(" in _subui_html and "applyExpBadge(a)" in _subui_html and "expbadge" in _subui_html
+assert "class=\"ak-name\"" in _subui_html and "class=\"ak-allow\"" in _subui_html and "class=\"ak-days\"" in _subui_html
+assert "cfissueapply" in _subui_html and "cfrevokeapply" in _subui_html and "cfdelete" in _subui_html
+assert "class=\"applyrow\"" in _subui_html and "revokeApply(" in _subui_html and "delUser(this.dataset.name,this)" in _subui_html
+assert "class=\"newsubbody\"" in _subui_html and ".newsubbody{display:none}" in _subui_html
+assert "id=\"createsubbox\"" in _subui_html and "id=\"newu\"" in _subui_html and "id=\"newp\"" in _subui_html
+assert "createsubbox');if(_cb)_cb.classList.remove('open')" in _subui_html
+assert _subui_html.count("let _shorten") <= 1
+assert "localStorage" not in _subui_html
+print("SUBUI COLLAPSE TESTS PASSED")
+# ================= CHECKFIX ROUND (client-ip coverage + sortbtn initial label) =================
+_ck_html = c.get("/").data.decode()
+_ck_app = open("app.py", encoding="utf-8").read()
+assert '"setup:"+_client_ip()' in _ck_app
+assert '"pwchange:" + _client_ip()' in _ck_app
+assert "remote_addr" not in _ck_app.split("def setup")[1].split("def ")[0]
+assert 'data-i="sortRecent"' in _ck_html and ">最近调用</button>" not in _ck_html
+print("CHECKFIX CLIENT-IP/SORTBTN TESTS PASSED")
+
+import base64
+# ================= FIXALL ROUND (S1/M1-M7/L1-L5/L7/L8; written, run on user word) =================
+_fx_src = pathlib.Path("app.py").read_text(encoding="utf-8")
+_fx_html = _ac.get("/").data.decode()
+# --- S1: import preserves CURRENT 2FA; backup 2FA never adopted; pending MAC-covered but discarded ---
+assert "2FA state is NEVER taken from the backup" in _fx_src
+assert "if False:  # backup 2FA rows intentionally unused" in _fx_src
+assert '"totp_pending"' in _fx_src.split("_BACKUP_TABLES")[1][:400]
+assert "两步验证（2FA）状态保留" in _fx_html and "2FA state are kept" in _fx_html
+assert ("import must restore backup " + "2FA state") not in pathlib.Path("test_app.py").read_text(encoding="utf-8")
+# functional: enable 2FA, export while enabled, disable, import -> still disabled (backup cannot re-enable);
+# then re-enable with a fresh factor, import the OLD (pre-enable style) backup -> still enabled, factor unchanged.
+while int(time.time()) // 30 <= m._totp_row("kk")["last_used_step"]:
+    time.sleep(0.2)
+assert _ac.post("/api/2fa/disable", json={"password": "testpass123", "code": m._totp_code(_new_raw, int(time.time()) // 30)}, headers=_ACH).status_code == 200
+_ACH = {"X-CSRF-Token": _ac.get_cookie("okey_csrf").value}  # disable rotated cookies
+_r = _ac.get("/api/export"); assert _r.status_code == 200, _r.data
+_bk2 = _r.data  # backup taken while 2FA disabled
+assert _ac.post("/api/import", data={"backup": (_io.BytesIO(_bk2), "b.db")}, headers=_ACH, content_type="multipart/form-data").status_code == 200
+assert m._totp_enabled("kk") is False, "S1: disabled backup import must keep current (disabled) state"
+# enable again via setup flow, then import the disabled-era backup: must stay enabled with the NEW factor
+_r = _ac.post("/api/2fa/setup", json={"password": "testpass123"}, headers=_ACH); assert _r.status_code == 200, _r.data
+_new_secret_b32 = _r.get_json()["secret"]
+_new_raw2 = base64.b32decode(_new_secret_b32 + "=" * (-len(_new_secret_b32) % 8))
+assert _new_raw2, "need b32 decode helper for S1 test"
+while int(time.time()) // 30 <= (m._totp_row("kk")["last_used_step"] if m._totp_row("kk") else -1):
+    time.sleep(0.2)
+_r = _ac.post("/api/2fa/enable", json={"password": "testpass123", "code": m._totp_code(_new_raw2, int(time.time()) // 30)}, headers=_ACH)
+assert _r.status_code == 200, _r.data
+_ACH = {"X-CSRF-Token": _ac.get_cookie("okey_csrf").value}
+assert m._totp_enabled("kk") is True
+_raw_secret = _new_raw2  # FIXALL re-enabled with a fresh factor; later blocks use it
+_fx_factor_before = m._totp_decrypt(m._totp_row("kk"))
+assert _ac.post("/api/import", data={"backup": (_io.BytesIO(_bk2), "b.db")}, headers=_ACH, content_type="multipart/form-data").status_code == 200
+assert m._totp_enabled("kk") is True, "S1: old/disabled backup must NOT close current 2FA"
+assert m._totp_decrypt(m._totp_row("kk")) == _fx_factor_before, "S1: backup factor must not replace current factor"
+# pending tamper breaks MAC (L1) but pending rows are never imported (S1/L1)
+_bkc = sqlite3.connect(os.path.join(tmp, "totp-backup.db"))
+try:
+    _bkc.execute("INSERT INTO totp_pending VALUES('kk',X'00',X'00',1)"); _bkc.commit()
+    try:
+        m._validate_backup(os.path.join(tmp, "totp-backup.db")); assert False, "tampered totp_pending must fail MAC"
+    except ValueError:
+        pass
+finally:
+    _bkc.close()
+print("FIXALL S1/L1 2FA-PRESERVE TESTS PASSED")
+# --- M1: effective client IP matrix ---
+assert "def _client_ip():" in _fx_src and "CF-Connecting-IP" in _fx_src
+assert '"login-ip:" + _cip' in _fx_src and '"v1fail:" + ip' in _fx_src and "_client_ip()[:64]" in _fx_src
+_orig_trusted = m.TRUSTED_PROXIES
+try:
+    m.TRUSTED_PROXIES = frozenset({"203.0.113.9"})
+    with _ac.application.test_request_context("/", headers={"CF-Connecting-IP": "198.51.100.7"}, environ_base={"REMOTE_ADDR": "203.0.113.9"}):
+        assert m._client_ip() == "198.51.100.7"
+    with _ac.application.test_request_context("/", headers={"CF-Connecting-IP": "not-an-ip"}, environ_base={"REMOTE_ADDR": "203.0.113.9"}):
+        assert m._client_ip() == "203.0.113.9"
+    with _ac.application.test_request_context("/", headers={"CF-Connecting-IP": "198.51.100.7", "X-Forwarded-For": "198.51.100.8"}, environ_base={"REMOTE_ADDR": "192.0.2.5"}):
+        assert m._client_ip() == "192.0.2.5", "untrusted peer: CF/XFF must be ignored"
+finally:
+    m.TRUSTED_PROXIES = _orig_trusted
+print("FIXALL M1 CLIENT-IP TESTS PASSED")
+# --- M2: copy fallback accepts selection starting at 0 covering full text ---
+assert "a.selectionStart===0" in _fx_html and "(a.selectionEnd-a.selectionStart)>=text.length" in _fx_html
+assert "!!a.selectionStart" not in _fx_html
+print("FIXALL M2 COPYSEL TESTS PASSED")
+# --- M3: PATCH with only confirm_shorten -> 400 invalid token, no empty UPDATE, conn closed ---
+_fx_toks = _ac.get("/api/secrets", headers=_ACH).get_json()
+_fx_tid = _fx_toks[0]["tokens"][0]["id"]
+_r = _ac.patch(f"/api/tokens/{_fx_tid}", json={"confirm_shorten": True}, headers=_ACH)
+assert _r.status_code == 400 and _r.get_json().get("error") == "invalid token", _r.data
+assert "if not sets:" in _fx_src
+print("FIXALL M3 PATCH-EMPTY TESTS PASSED")
+# --- M4: unified apply status; header badge = nearest active expiry ---
+assert "function applyStatus(a)" in _fx_html and "function applyHeadBadge(list)" in _fx_html
+assert "_ast=='expired'" in _fx_html and "applyHeadBadge(mine)" in _fx_html
+assert "mine.find(a=>a.expires_at)" not in _fx_html
+assert "a.revoked?I[lang].revoke:I[lang].active" not in _fx_html
+print("FIXALL M4 APPLY-STATUS TESTS PASSED")
+# --- M5: totpAction confirm-before-API + disable in flight + clear after success ---
+_fx_t2 = _fx_html[_fx_html.index("async function totpAction"):_fx_html.index("async function login()")]
+assert _fx_t2.index("cfAsk(") < _fx_t2.index("api('POST','/api/2fa/disable'") or _fx_t2.index("cfAsk(") < _fx_t2.index("/api/2fa/disable")
+assert "disabled=true" in _fx_t2 and "pw.value=''" in _fx_t2 and "c.value=''" in _fx_t2
+assert "cfTotpOff:'" in _fx_html and "cfTotpRegen:'" in _fx_html and "cfTotpOff:'" in _fx_html
+assert _fx_html.count("cfTotpOff:'") == 2 and _fx_html.count("cfTotpRegen:'") == 2
+assert 'onclick="totpAction(true,this)"' in _fx_html and 'onclick="totpAction(false,this)"' in _fx_html
+print("FIXALL M5 TOTP-CONFIRM TESTS PASSED")
+# --- M6/L2: atomic consume helper used by disable(regen) and setup re-bind ---
+assert "def _consume_totp_factor(" in _fx_src and "def _match_recovery_hash(" in _fx_src
+assert "_consume_totp_factor(c, u, trow, step, code, _rec_h)" in _fx_src
+assert "_consume_totp_factor(c, u, _existing, _setup_step, _code, _setup_rec_h)" in _fx_src
+assert "codes = _new_recovery_codes() if regenerate" not in _fx_src.split("def totp_disable")[1].split("def ")[0] or "consume FIRST" in _fx_src
+print("FIXALL M6/L2 ATOMIC-CONSUME TESTS PASSED")
+# --- M7: help neutral placeholder + corrected trusted wording; compose passthrough ---
+_hzh = _ac.get("/api/help?lang=zh").get_data(as_text=True); _hen = _ac.get("/api/help?lang=en").get_data(as_text=True)
+assert "<your-public-hostname>" not in _hzh and "<your-public-hostname>" not in _hen
+assert "代码默认空" in _hzh and "code default is EMPTY" in _hen
+assert "default: the measured Tunnel origin peer" not in _hen and "默认仅实测 Tunnel" not in _hzh
+print("FIXALL M7 HELP TESTS PASSED")
+# --- L3: update-check persistence + Later(session)/Close(version cookie) ---
+assert "_UPDATE_STATE_FILE" in _fx_src and "_load_update_state()" in _fx_src and "_save_update_state()" in _fx_src
+assert "data/update-check.json" in _hzh or "update-check.json" in _hzh
+assert "function laterUpdate()" in _fx_html and 'onclick="laterUpdate()"' in _fx_html
+assert "max-age=31536000" in _fx_html[_fx_html.index("function dismissUpdate"):][:400]
+print("FIXALL L3 UPD-PERSIST TESTS PASSED")
+# --- L4: AUDIT_ACTIONS complete zh/en; sortheadbtn title localized ---
+for _a in ("totp_setup_begin", "totp_enabled", "totp_disabled", "totp_recovery_regenerated", "totp_disable_failed", "login_2fa_failed", "login_2fa_totp", "login_2fa_recovery", "token_pending_expired"):
+    assert f"{_a}:'" in _fx_html, _a
+assert _fx_html.count("totp_enabled:'") == 2 and _fx_html.count("login_2fa_failed:'") == 2
+assert 'id="sortheadbtn"' in _fx_html and 'data-ph="sortToggle"' in _fx_html
+assert "sortheadbtn').title=I[lang].sortToggle" in _fx_html
+assert chr(34) + "title=" + chr(34) + "点击切换排序" not in _fx_html  # old hardcoded title attr replaced
+print("FIXALL L4 AUDIT-I18N TESTS PASSED")
+# --- L7: subhead wrap, aria-expanded, touch targets, createsubbox reset ---
+assert ".subhead{display:flex;align-items:center;gap:8px;min-height:48px;flex-wrap:wrap}" in _fx_html
+assert 'aria-expanded="false"' in _fx_html and "setAttribute('aria-expanded'" in _fx_html
+assert ".applyrow .danger{" in _fx_html and "min-height:44px}" in _fx_html.split(".applyrow .danger{")[1][:200]
+assert "_cbx.classList.remove('open')" in _fx_html
+print("FIXALL L7 SUBUI TESTS PASSED")
+# --- L8: ERROR_ZH dedup; secExpBadge expired-only; errorText keeps safe detail ---
+assert _fx_html.count("'invalid request':'") == 1
+assert "hasExp" in _fx_html and "expbadge bad" in _fx_html.split("function secExpBadge")[1][:600]
+_et = _fx_html[_fx_html.index("function errorText"):_fx_html.index("function errorText")+700]
+assert "_safe" in _et and "requestfail+': '+s" in _et
+print("FIXALL L8 MISC TESTS PASSED")
+# --- L5: README consistency (whichever repo copy the test runs in) ---
+_rd = pathlib.Path("README.md").read_text(encoding="utf-8")
+assert "只保留最近 5 份" in _rd and "不上公网" not in _rd
+assert "内网直连" in _rd and "公网 HTTPS 入口" in _rd
+assert "update-check.json" in _rd
+if "ghcr.io" in pathlib.Path("compose.yaml").read_text(encoding="utf-8"):
+    assert "docker compose pull" in _rd
+    for _img in ("docs/zh-01-setup.png", "docs/en-01-setup.png", "docs/zh-02-masterkey.png", "docs/en-02-masterkey.png", "docs/zh-03-keys.png", "docs/en-03-keys.png"):
+        assert _img in _rd, _img
+print("FIXALL L5 README TESTS PASSED")
+print("FIXALL ROUND TESTS PASSED")
+
 print("ALL TESTS PASSED")
