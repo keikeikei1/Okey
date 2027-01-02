@@ -3704,7 +3704,7 @@ function csrf(){return document.cookie.split('; ').find(x=>x.startsWith('okey_cs
 function hasUncopiedTok(){return Object.values(newTok).some(t=>t.token&&!t.copied)}
 window.addEventListener('beforeunload',e=>{if(hasUncopiedTok()){e.preventDefault();e.returnValue=''}});
 async function api(m,path,body){let r=await fetch(path,{method:m,headers:{'Content-Type':'application/json','X-CSRF-Token':csrf()},body:body?JSON.stringify(body):undefined});
- if(r.status==401&&path!='/api/login'&&path!='/api/login/2fa'&&path!='/api/setup'&&path!='/api/password'){
+ if(r.status==401&&path!='/api/login'&&path!='/api/login/2fa'&&path!='/api/setup'&&path!='/api/password'&&path!='/api/2fa/disable'&&path!='/api/2fa/enable'&&path!='/api/2fa/setup'){
   if(hasUncopiedTok())toast(I[lang].tokexpire);else location.reload()}
  let d=await r.json().catch(()=>({})); if(!r.ok)throw d.error||r.status; return d}
 let authBusy=false;let totpEnabled=false;

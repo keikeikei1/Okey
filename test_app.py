@@ -2793,6 +2793,9 @@ assert "cfTotpOff:'" in _fx_html and "cfTotpRegen:'" in _fx_html and "cfTotpOff:
 assert _fx_html.count("cfTotpOff:'") == 2 and _fx_html.count("cfTotpRegen:'") == 2
 assert 'onclick="totpAction(true,this)"' in _fx_html and 'onclick="totpAction(false,this)"' in _fx_html
 print("FIXALL M5 TOTP-CONFIRM TESTS PASSED")
+# RECfix: business 401s from 2fa mgmt must not full-reload (was: click regen -> refresh, codes hidden)
+assert "/api/2fa/disable" in _fx_html and "/api/2fa/enable" in _fx_html and "/api/2fa/setup" in _fx_html.split("async function api(")[1].split("let d=")[0]
+print("RECFIX 2FA-401-NORELOAD TESTS PASSED")
 # --- M6/L2: atomic consume helper used by disable(regen) and setup re-bind ---
 assert "def _consume_totp_factor(" in _fx_src and "def _match_recovery_hash(" in _fx_src
 assert "_consume_totp_factor(c, u, trow, step, code, _rec_h)" in _fx_src
